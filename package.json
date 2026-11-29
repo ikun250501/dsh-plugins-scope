@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugins-scope",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "type": "module",
   "description": "DeepSeek Harness 插件：按全局 / 工作区 / 会话三级管理第三方插件是否生效，真实隐藏工具、提示词、上下文、技能与 llm/stream 拦截。",
   "license": "MIT",

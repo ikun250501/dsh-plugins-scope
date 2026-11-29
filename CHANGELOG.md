@@ -1,9 +1,13 @@
+# Changelog
+
+## 0.5.1
+
+- 工作区/会话右键菜单的「插件作用域…」增加与重命名、删除同级的 SVG 图标。
+
 ## 0.5.0
 
 - npm 包名改为 `dsh-plugins-scope`（`dsh-plugin-scope` 被占用）；GitHub 仓库仍为 `ikun250501/dsh-plugin-scope`。
 - 兼容旧名：profile 解析与保护名单同时识别 `dsh-plugin-scope`。
-
-# Changelog
 
 ## 0.3.1
 

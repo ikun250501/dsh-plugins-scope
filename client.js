@@ -607,6 +607,17 @@ window.__ModuleLoader__.load({
       }, '插件作用域');
     }
 
+    function IconScope() {
+      return h('svg', {
+        width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none',
+        stroke: 'currentColor', strokeWidth: 1.2, strokeLinejoin: 'round', 'aria-hidden': 'true',
+      },
+        h('rect', { x: 2.25, y: 2.25, width: 11.5, height: 3.1, rx: 1.1 }),
+        h('rect', { x: 2.25, y: 6.45, width: 8.5, height: 3.1, rx: 1.1 }),
+        h('rect', { x: 2.25, y: 10.65, width: 5.4, height: 3.1, rx: 1.1 }),
+      )
+    }
+
     function workspaceMenu(ctx) {
       return ctx.effect(() => ctx.contextMenus.register({
         id: 'dsh-plugins-scope:workspace',
@@ -617,6 +628,7 @@ window.__ModuleLoader__.load({
           return [{
             id: 'plugin-scopes:open',
             label: '插件作用域…',
+            icon: { key: 'plugin-scope' },
             run: () => openDialog({
               level: 'workspace',
               id: workspaceId,
@@ -637,6 +649,7 @@ window.__ModuleLoader__.load({
           return [{
             id: 'plugin-scopes:open',
             label: '插件作用域…',
+            icon: { key: 'plugin-scope' },
             run: () => openDialog({
               level: 'session',
               id: sessionId,
@@ -668,6 +681,10 @@ window.__ModuleLoader__.load({
           order: 800,
           label: '插件作用域窗口',
         }, OverlayHost));
+        ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({
+          name: 'contextMenu.icon',
+          key: 'plugin-scope',
+        }, IconScope));
         workspaceMenu(ctx);
         sessionMenu(ctx);
       },
