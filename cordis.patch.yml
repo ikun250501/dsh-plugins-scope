@@ -1,0 +1,3 @@
+- insert:
+    - id: plugin-scopes
+      name: dsh-plugin-scope

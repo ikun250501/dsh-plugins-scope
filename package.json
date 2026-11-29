@@ -1,0 +1,58 @@
+{
+  "name": "dsh-plugin-scope",
+  "version": "0.4.0",
+  "type": "module",
+  "description": "第三方插件作用域管理：全局 / 工作区 / 会话三级继承；工具、提示词、上下文、技能与 llm/stream 拦截按作用域真实隐藏。",
+  "license": "MIT",
+  "author": "ikun250501",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ikun250501/dsh-plugin-scope.git"
+  },
+  "homepage": "https://github.com/ikun250501/dsh-plugin-scope#readme",
+  "bugs": {
+    "url": "https://github.com/ikun250501/dsh-plugin-scope/issues"
+  },
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "check": "node --check index.js && node --check client.js"
+  },
+  "keywords": [
+    "dsh",
+    "plugin",
+    "scope",
+    "session",
+    "workspace"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-context-menu"
+      ]
+    }
+  }
+}

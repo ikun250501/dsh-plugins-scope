@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Plugin Scopes",
+    "description": "Enable third-party plugins per workspace and session with three-level inheritance. Layer-scoped, nothing uninstalled or rewritten.",
+    "detail": "docs/DETAIL.en.md"
+  }
+}
