@@ -1,6 +1,14 @@
-# 插件作用域 / dsh-plugins-scope
+# dsh-plugins-scope
 
-按 **全局 / 工作区 / 会话** 三级管理第三方插件是否生效。每一层只有 **开 / 关 / 继承**，默认继承；官方插件和基础 UI 不参与。
+[English](README.en.md) | 中文
+
+[![npm](https://img.shields.io/npm/v/dsh-plugins-scope)](https://www.npmjs.com/package/dsh-plugins-scope)
+[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.x-6f42c1)](https://github.com/deepseek-ai/deepseek-harness)
+
+> **DeepSeek Harness（DSH）插件**：按 **全局 / 工作区 / 会话** 三级管理第三方插件是否生效。
+>
+> 每一层只有 **开 / 关 / 继承**，默认继承；官方插件和基础 UI 不参与。
 
 ![三级继承示意](docs/preview.svg)
 
@@ -79,6 +87,4 @@ MIT。
 
 ---
 
-# dsh-plugins-scope (English)
-
-Scope manager for third-party DSH plugins across **global / workspace / session**, with tri-state inheritance. It filters tools, prompt sections, contexts, skills and `llm/stream` hooks per agent; pure UI plugins only get a global toggle. Requires DSH `0.2.2-rc.x` and Node.js `>= 24.9`. It patches DSH internals, so re-verify after DSH upgrades. MIT licensed.
+English README: [README.en.md](README.en.md)
