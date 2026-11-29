@@ -17,7 +17,7 @@
 - **三级继承**：会话覆盖工作区，工作区覆盖全局；没设过的层自动跟随上一层。
 - **自动分类**：读取插件包描述，区分“会话级”（工具、模型、提示词、技能、代理等）与“仅全局”（壁纸、主题、界面、管理器等）。
 - **五个真实出口**：关闭后，工具从模型工具表消失、提示词段与上下文不再注入、随包技能不再出现、`llm/stream` 请求拦截被跳过；不是只把界面上的字改掉。
-- **三处入口**：插件管理 → **作用域** 页签；工作区 “…” 菜单 → **插件作用域…**；会话 “…” 菜单 / 新建会话行 → **插件作用域**。
+- **三处入口**：插件管理 → **作用域** 页签；工作区 “…” 菜单 → **插件作用域…**；会话 “…” 菜单 / 新建会话行 → **插件作用域**。工作区/会话菜单项带独立 SVG 图标，与重命名、删除同级。
 
 ## 关闭的语义
 
@@ -36,11 +36,14 @@
 要求：DSH `0.2.2-rc.x`，Node.js `>= 24.9`。
 
 ```bash
-# 从 GitHub
+# 从 npm
+dsh plugin --profile <profile> add dsh-plugins-scope
+
+# 从 GitHub（npm 尚未发布对应版本时）
 dsh plugin --profile <profile> add github:ikun250501/dsh-plugins-scope
 
-# 本地开发
-dsh plugin --profile <profile> add dsh-plugins-scope
+# 本地开发（<本地包目录> 指向含 dsh.bundle.patch 的目录）
+dsh plugin --profile <profile> add <本地包目录>
 ```
 
 桌面客户端也可用插件管理器安装：`plugin_manager install_bundle target=<包目录或包名>`。安装后若提示重启，重启对应实例。
@@ -59,6 +62,7 @@ dsh plugin --profile <profile> add dsh-plugins-scope
 - `SystemPrompt.assemble` / `SystemPrompt.context`
 - `SkillsService.list` / `get`
 - `EventsService.waterfall`（仅 `llm/stream`）
+- `AgentLoop.initializeAgent`（仅在启用托管加载时）
 
 这些是内部实现，不是公开稳定 API；DSH 升级后可能失效。升级 DSH 后请先在一个临时会话里验证“关掉后工具/提示词确实消失”。
 

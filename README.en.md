@@ -17,7 +17,7 @@
 - **Tri-state inheritance** — a session inherits its workspace, a workspace inherits global; any layer that was never changed follows its parent.
 - **Automatic classification** — reads each package description to separate “session-scoped” plugins (tools, models, prompts, skills, agents) from “global-only” plugins (wallpapers, themes, UI, managers).
 - **Five real enforcement points** — turning a plugin off removes its tools from the model schema, stops its prompt sections and contexts from being injected, hides its skills, and skips its `llm/stream` hooks. It is not a UI-only switch.
-- **Three entry points** — Plugin Manager → **Scope** tab; Workspace “…” menu → **Plugin scope…**; Session “…” menu / New Session row → **Plugin scope**.
+- **Three entry points** — Plugin Manager → **Scope** tab; Workspace “…” menu → **Plugin scope…**; Session “…” menu / New Session row → **Plugin scope**. The workspace/session menu items carry their own SVG icon, alongside Rename and Delete.
 
 ## What "off" means
 
@@ -60,6 +60,7 @@ The plugin patches DSH internals:
 - `SystemPrompt.assemble` / `SystemPrompt.context`
 - `SkillsService.list` / `get`
 - `EventsService.waterfall` (only `llm/stream`)
+- `AgentLoop.initializeAgent` (only when managed loading is enabled)
 - `agentLoop.initializeAgent` (managed composition only)
 
 These are internal implementations, not a stable public API. A DSH upgrade may break them. After upgrading DSH, verify in a throwaway session that turning a plugin off really removes its tools/prompts.
