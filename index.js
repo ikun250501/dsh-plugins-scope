@@ -40,6 +40,7 @@ const PROTECTED = new Set([
   '@deepseek-ai/dsh-base',
   '@deepseek-ai/dsh-web-app',
   '@linxin666/dsh-web-ui-all',
+  'dsh-plugins-scope',
   'dsh-plugin-scope',
 ]);
 
@@ -108,7 +109,7 @@ function resolveProfileDir() {
       const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
       const bundles = pkg.dsh?.profile?.bundles ?? [];
       const deps = pkg.dependencies ?? {};
-      if (bundles.includes('dsh-plugin-scope') || deps['dsh-plugin-scope']) return dir;
+      if (bundles.includes('dsh-plugins-scope') || deps['dsh-plugins-scope'] || bundles.includes('dsh-plugin-scope') || deps['dsh-plugin-scope']) return dir;
     } catch {
       /* not a profile */
     }
@@ -182,7 +183,7 @@ function packageDir(pkgName) {
 
 function isThirdParty(pkgName) {
   if (pkgName.startsWith('@deepseek-ai/')) return false;
-  if (pkgName === 'dsh-plugin-scope' || pkgName === 'dsh-scope-probe') return false;
+  if (pkgName === 'dsh-plugins-scope' || pkgName === 'dsh-plugin-scope' || pkgName === 'dsh-scope-probe') return false;
   return true;
 }
 

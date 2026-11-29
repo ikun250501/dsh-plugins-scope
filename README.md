@@ -1,4 +1,4 @@
-# 插件作用域 / dsh-plugin-scope
+# 插件作用域 / dsh-plugins-scope
 
 按 **全局 / 工作区 / 会话** 三级管理第三方插件是否生效。每一层只有 **开 / 关 / 继承**，默认继承；官方插件和基础 UI 不参与。
 
@@ -32,7 +32,7 @@
 dsh plugin --profile <profile> add github:ikun250501/dsh-plugin-scope
 
 # 本地开发
-dsh plugin --profile <profile> add D:/path/to/dsh-plugin-scope
+dsh plugin --profile <profile> add dsh-plugins-scope
 ```
 
 桌面客户端也可用插件管理器安装：`plugin_manager install_bundle target=<包目录或包名>`。安装后若提示重启，重启对应实例。
@@ -56,7 +56,7 @@ dsh plugin --profile <profile> add D:/path/to/dsh-plugin-scope
 
 ## 卸载
 
-1. 在插件管理器里移除 `dsh-plugin-scope`（或 `plugin_manager remove_bundle`）。
+1. 在插件管理器里移除 `dsh-plugins-scope`（或 `plugin_manager remove_bundle`）。
 2. 确认 profile 的 `package.json` 依赖与 `dsh.profile.bundles` 里不再有它。
 3. 存储可保留，也可删除 `storages/plugin-scopes/<profile>.json`。
 
@@ -79,6 +79,6 @@ MIT。
 
 ---
 
-# dsh-plugin-scope (English)
+# dsh-plugins-scope (English)
 
 Scope manager for third-party DSH plugins across **global / workspace / session**, with tri-state inheritance. It filters tools, prompt sections, contexts, skills and `llm/stream` hooks per agent; pure UI plugins only get a global toggle. Requires DSH `0.2.2-rc.x` and Node.js `>= 24.9`. It patches DSH internals, so re-verify after DSH upgrades. MIT licensed.

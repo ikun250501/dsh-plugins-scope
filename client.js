@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: 'dsh-plugin-scope',
+  id: 'dsh-plugins-scope',
   factory(require) {
     const React = require('react');
     const h = React.createElement;
@@ -609,7 +609,7 @@ window.__ModuleLoader__.load({
 
     function workspaceMenu(ctx) {
       return ctx.effect(() => ctx.contextMenus.register({
-        id: 'dsh-plugin-scope:workspace',
+        id: 'dsh-plugins-scope:workspace',
         target: 'workspace',
         order: 150,
         resolve: async (target) => {
@@ -629,7 +629,7 @@ window.__ModuleLoader__.load({
 
     function sessionMenu(ctx) {
       return ctx.effect(() => ctx.contextMenus.register({
-        id: 'dsh-plugin-scope:session',
+        id: 'dsh-plugins-scope:session',
         target: 'session',
         order: 250,
         resolve: async (target) => {

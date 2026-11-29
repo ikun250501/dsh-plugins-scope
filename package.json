@@ -1,6 +1,6 @@
 {
-  "name": "dsh-plugin-scope",
-  "version": "0.4.0",
+  "name": "dsh-plugins-scope",
+  "version": "0.5.0",
   "type": "module",
   "description": "第三方插件作用域管理：全局 / 工作区 / 会话三级继承；工具、提示词、上下文、技能与 llm/stream 拦截按作用域真实隐藏。",
   "license": "MIT",
