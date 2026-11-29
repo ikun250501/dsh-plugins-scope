@@ -39,7 +39,11 @@ window.__ModuleLoader__.load({
 
     function sourceOf(row, level) {
       if (!row.scoped) return '全局';
-      if (level === 'session' && (row.session === 'on' || row.session === 'off')) return '本会话';
+      if (level === 'session') {
+        if (row.sessionSource === 'own') return '本会话';
+        if (row.sessionSource === 'parent') return '父会话';
+        if (row.session === 'on' || row.session === 'off') return '本会话';
+      }
       if (row.workspace === 'on' || row.workspace === 'off') return '工作区';
       return '全局';
     }
@@ -99,12 +103,16 @@ window.__ModuleLoader__.load({
       return value === 'on' || value === 'off';
     }
 
-    function parentName(level) {
-      return level === 'session' ? '工作区' : '全局';
+    function parentName(row, level) {
+      if (level === 'session') return row.sessionSource === 'parent' ? '父会话' : '工作区';
+      return '全局';
     }
 
     function parentValue(row, level) {
-      return level === 'session' ? row.parent : row.global;
+      if (level === 'session') {
+        return row.sessionSource === 'parent' ? row.sessionEffective : row.parent;
+      }
+      return row.global;
     }
 
     // Copy of the shipped two-state switch: a 36x20 pill with a 14px knob.
@@ -256,7 +264,7 @@ window.__ModuleLoader__.load({
           h('div', { style: { display: 'flex', alignItems: 'center', gap: '14px' } },
             h('div', { style: { textAlign: 'right', minWidth: '148px' } },
               h('div', { style: { fontSize: '12px', color: theme.muted } },
-                explicit ? '本层已固定' : `跟随${parentName(level)}`),
+                explicit ? '本层已固定' : `跟随${parentName(row, level)}`),
               h('div', { style: { marginTop: '3px', fontSize: '11px', color: theme.faint, display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '5px' } },
                 explicit
                   ? h('button', {
@@ -320,8 +328,8 @@ window.__ModuleLoader__.load({
               h('div', { style: { marginTop: '3px', fontSize: '12px', color: theme.faint } },
                 isSession
                   ? (state?.workspaceTitle
-                    ? `默认跟随工作区「${state.workspaceTitle}」；改动只影响这个会话。`
-                    : '默认跟随工作区；改动只影响这个会话。')
+                    ? `默认跟随工作区「${state.workspaceTitle}」；父会话有覆盖时跟随父会话；改动只影响这个会话。`
+                    : '默认跟随工作区；父会话有覆盖时跟随父会话；改动只影响这个会话。')
                   : '默认跟随全局；改动只影响这个工作区。'),
             ),
             h('button', {

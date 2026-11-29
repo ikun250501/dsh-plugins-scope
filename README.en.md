@@ -29,7 +29,7 @@
 | `llm/stream` hooks | That session skips the plugin's listeners on the next request |
 | Pure UI / global services | Global toggle only; flips the profile bundle and asks for a restart |
 
-Limitations: forked sessions follow the workspace only (they do not inherit the parent session's overrides); pure client UI is loaded once per web boot; a plugin's own timers/background services are not stopped by “off”. This plugin is a scope manager, not a sandbox.
+Limitations: pure client UI is loaded once per web boot; a plugin's own timers/background services are not stopped by “off”. Forked sessions and subagents read the parent session's overrides first (walking the parent chain, not copying them); if the parent is deleted they fall back to the workspace. This plugin is a scope manager, not a sandbox.
 
 ## Install
 

@@ -11,6 +11,7 @@
 // resolves through the same view).
 
 import fs from 'node:fs';
+import zlib from 'node:zlib';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -593,8 +594,87 @@ function canonicalSessionId(ctx, sessionId) {
   return raw.startsWith('session-') ? raw : `session-${raw}`;
 }
 
-function effective(store, key, workspaceId, sessionId) {
-  const session = sessionId ? sessionValue(store, sessionId, key) : 'inherit';
+const sessionHeaderCache = new Map();
+
+// Session#get only knows live agents; a fork that is not open (or an archived
+// parent) is only available in its persisted header, so fall back to the log.
+function storedSessionHeader(sessionId) {
+  const variants = [...sessionIdVariants(sessionId)];
+  for (const id of variants) {
+    if (sessionHeaderCache.has(String(id))) return sessionHeaderCache.get(String(id));
+  }
+  let header = null;
+  try {
+    const root = path.join(dshHome(), 'sessions');
+    for (const dir of fs.readdirSync(root)) {
+      for (const id of variants) {
+        const file = path.join(root, dir, id, 'session.v4.jsonl.zstd');
+        if (!fs.existsSync(file)) continue;
+        const raw = zlib.zstdDecompressSync
+          ? zlib.zstdDecompressSync(fs.readFileSync(file)).toString('utf8')
+          : '';
+        const first = raw.split('\n')[0];
+        if (first) header = JSON.parse(first);
+        break;
+      }
+      if (header) break;
+    }
+  } catch {
+    header = null;
+  }
+  for (const id of variants) sessionHeaderCache.set(String(id), header);
+  return header;
+}
+
+function sessionParentOf(ctx, sessionId) {
+  for (const id of sessionIdVariants(sessionId)) {
+    let session = null;
+    try {
+      session = ctx.sessions.get(id);
+    } catch {
+      /* fall back to the persisted header */
+    }
+    if (!session) session = storedSessionHeader(id);
+    const parent = session?.parentSession
+      ?? session?.header?.parentSession
+      ?? session?.meta?.parentSession;
+    if (parent) return String(parent);
+  }
+  return null;
+}
+
+// A forked session inherits its parent's own override; a subagent inherits the
+// session that spawned it. Read the chain instead of copying values, so a later
+// change on the parent is still visible to the child.
+function sessionValueChain(ctx, store, sessionId, key) {
+  const seen = new Set();
+  let current = sessionId;
+  let depth = 0;
+  while (current && depth < 32) {
+    const ids = [...sessionIdVariants(current)].filter((id) => !seen.has(String(id)));
+    if (ids.length === 0) break;
+    for (const id of ids) {
+      seen.add(String(id));
+      const value = levelValue(store.sessions[id], key);
+      if (value !== 'inherit') return { value, source: depth === 0 ? 'own' : 'parent' };
+    }
+    current = sessionParentOf(ctx, current);
+    depth += 1;
+  }
+  return { value: 'inherit', source: null };
+}
+
+// What this session would inherit if its own override were removed. Kept
+// separate from sessionValueChain so an explicit child override still shows the
+// real parent value in the UI.
+function sessionInheritedValue(ctx, store, sessionId, key) {
+  const parent = sessionParentOf(ctx, sessionId);
+  if (!parent) return 'inherit';
+  return sessionValueChain(ctx, store, parent, key).value;
+}
+
+function effective(ctx, store, key, workspaceId, sessionId) {
+  const session = sessionId ? sessionValueChain(ctx, store, sessionId, key).value : 'inherit';
   if (session !== 'inherit') return session;
   const workspace = workspaceId ? levelValue(store.workspaces[workspaceId], key) : 'inherit';
   if (workspace !== 'inherit') return workspace;
@@ -765,7 +845,7 @@ function makeService(ctx) {
     for (const row of rows) {
       if (!row.capability) continue;
       const value = row.scoped
-        ? effective(store, row.key, workspaceId, sessionId)
+        ? effective(ctx, store, row.key, workspaceId, sessionId)
         : levelValue(store.global, row.key) === 'inherit'
           ? 'on'
           : levelValue(store.global, row.key);
@@ -787,7 +867,7 @@ function makeService(ctx) {
     const packages = []
     for (const row of rows) {
       if (!row.scoped || !managed.has(row.key)) continue
-      if (effective(store, row.key, workspaceId, sessionId) === 'on') packages.push(row.key)
+      if (effective(ctx, store, row.key, workspaceId, sessionId) === 'on') packages.push(row.key)
     }
     return packages
   }
@@ -891,7 +971,7 @@ function makeService(ctx) {
     for (const row of rows) {
       if (!row.capability) continue;
       const value = row.scoped
-        ? effective(store, row.key, workspaceId, sessionId)
+        ? effective(ctx, store, row.key, workspaceId, sessionId)
         : levelValue(store.global, row.key) === 'inherit'
           ? 'on'
           : levelValue(store.global, row.key);
@@ -909,7 +989,7 @@ function makeService(ctx) {
     const hidden = new Set();
     for (const row of rows) {
       if (!row.scoped) continue;
-      if (effective(store, row.key, workspaceId, sessionId) === 'off') hidden.add(row.key);
+      if (effective(ctx, store, row.key, workspaceId, sessionId) === 'off') hidden.add(row.key);
     }
     return hidden;
   }
@@ -1232,10 +1312,24 @@ function makeService(ctx) {
       const scopedWorkspaceId = resolvedWorkspaceId;
       const w = editable && scopedWorkspaceId ? levelValue(store.workspaces[scopedWorkspaceId], row.key) : 'inherit';
       const s = editable && sessionId ? sessionValue(store, sessionId, row.key) : 'inherit';
-      const resolved = editable ? effective(store, row.key, scopedWorkspaceId, sessionId) : g === 'inherit' ? 'on' : g;
+      const chain = editable && sessionId
+        ? sessionValueChain(ctx, store, sessionId, row.key)
+        : { value: 'inherit', source: null };
+      const resolved = editable ? effective(ctx, store, row.key, scopedWorkspaceId, sessionId) : g === 'inherit' ? 'on' : g;
       const globalEffective = g === 'inherit' ? 'on' : g;
       const workspaceEffective = w === 'inherit' ? globalEffective : w;
-      const parent = editable ? (sessionId ? workspaceEffective : workspaceId ? globalEffective : undefined) : undefined;
+      // When a fork inherits a parent-session override, the "previous level"
+      // shown in the UI is that parent value; otherwise it remains the workspace.
+      const sessionParentValue = editable && sessionId
+        ? sessionInheritedValue(ctx, store, sessionId, row.key)
+        : 'inherit';
+      const sessionEffective = chain.value === 'inherit' ? workspaceEffective : chain.value;
+      const sessionSource = s !== 'inherit' ? 'own' : (chain.source === 'parent' ? 'parent' : 'workspace');
+      const parent = editable
+        ? (sessionId
+          ? (sessionParentValue !== 'inherit' ? sessionParentValue : workspaceEffective)
+          : workspaceId ? globalEffective : undefined)
+        : undefined;
       return {
         key: row.key,
         name: row.name,
@@ -1253,6 +1347,9 @@ function makeService(ctx) {
         global: g === 'inherit' ? 'on' : g,
         workspace: w,
         session: s,
+        sessionEffective,
+        sessionSource,
+        sessionParentValue,
         parent,
         effective: resolved,
       };
@@ -1272,7 +1369,7 @@ function makeService(ctx) {
       workspaces,
       managed: store.managed,
       storage: storageFile(),
-      build: 'v7',
+      build: 'v10',
       sessionId: sessionId ?? null,
       workspaceId: resolvedWorkspaceId ?? null,
       workspaceTitle: workspaceRecord?.title ?? null,

@@ -44,7 +44,7 @@ There is intentionally no manual type override, so a row can never claim to be s
 
 - Client-only UI plugins load once per web boot and cannot disappear per session; only the global switch applies.
 - Plugins that register tools dynamically at runtime (e.g. `billion-context` after connecting) keep the tool filter per session; if they also rewrite `llm/stream`, their listeners are skipped per session as well.
-- Forked sessions and subagents inherit the parent session's overrides (not yet fully implemented).
+- Forked sessions and subagents read the parent session's overrides along the parent chain (not copied); if the parent session is deleted they fall back to the workspace.
 - Third-party only; official plugins and the built-in manager/install/update/market are untouched.
 
 ## Install / uninstall
