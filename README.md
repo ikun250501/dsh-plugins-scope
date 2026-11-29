@@ -29,7 +29,7 @@
 
 ```bash
 # 从 GitHub
-dsh plugin --profile <profile> add github:ikun250501/dsh-plugin-scope
+dsh plugin --profile <profile> add github:ikun250501/dsh-plugins-scope
 
 # 本地开发
 dsh plugin --profile <profile> add dsh-plugins-scope
