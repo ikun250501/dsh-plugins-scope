@@ -18,6 +18,160 @@ window.__ModuleLoader__.load({
       return body.data;
     }
 
+    function ClientUiHider({ sessionId }) {
+      useEffect(() => {
+        if (!sessionId) return undefined;
+        let disposed = false;
+        const sync = async () => {
+          try {
+            const state = await call({ op: 'state', sessionId });
+            if (disposed) return;
+            const hidden = [];
+            const idToPackage = new Map();
+            for (const row of (state?.rows ?? [])) {
+              for (const id of (row?.clientIds ?? [])) {
+                if (typeof id === 'string' && id) idToPackage.set(id, row.key);
+              }
+              if (row?.effective !== 'off') continue;
+              if (!row?.protected) hidden.push(row.key);
+            }
+            scopeIdToPackage = idToPackage;
+            publishScopeHidden(hidden);
+          } catch {
+            // Fail open: an unavailable scope API must never remove plugin UI.
+          }
+        };
+        sync();
+        const timer = setInterval(sync, 1500);
+        window.addEventListener('dsh-plugin-scope-changed', sync);
+        return () => {
+          disposed = true;
+          clearInterval(timer);
+          window.removeEventListener('dsh-plugin-scope-changed', sync);
+        };
+      }, [sessionId]);
+      return null;
+    }
+
+    // One generic layer for every React slot registration. The scope API works on
+    // package names; slot registrations expose either `key` (the package id) or an
+    // `id` derived from the package slug. Wrapping the component lets React
+    // re-render when the hidden set changes instead of relying on per-plugin CSS.
+    const scopeHidden = new Set();
+    const scopeHiddenListeners = new Set();
+    let scopeIdToPackage = new Map();
+
+    function publishScopeHidden(packages) {
+      const next = new Set((packages ?? []).filter((value) => typeof value === 'string' && value.length > 0));
+      if (next.size === scopeHidden.size && [...next].every((value) => scopeHidden.has(value))) return;
+      scopeHidden.clear();
+      for (const value of next) scopeHidden.add(value);
+      for (const listener of [...scopeHiddenListeners]) {
+        try { listener(); } catch { /* ignore one bad slot */ }
+      }
+    }
+
+
+    function slotOwnedBy(options, pkg) {
+      const key = typeof options?.key === 'string' ? options.key : '';
+      const id = typeof options?.id === 'string' ? options.id : '';
+      if (key === pkg || key.startsWith(`${pkg}/`) || key.startsWith(`${pkg}:`)) return true;
+      if (id && scopeIdToPackage.get(id) === pkg) return true;
+      const slug = pkg.replace(/^@[^/]+\//, '').replace(/^dsh-/, '');
+      return id === slug || id.startsWith(`${slug}-`) || id.startsWith(`${slug}:`) || id.startsWith(`${slug}.`);
+    }
+
+    function slotIsHidden(options) {
+      for (const pkg of scopeHidden) {
+        if (pkg === 'dsh-plugins-scope') continue;
+        if (slotOwnedBy(options, pkg)) return true;
+      }
+      return false;
+    }
+
+    function ScopeSlotGuard({ options, Component, ...props }) {
+      const hidden = React.useSyncExternalStore(
+        (listener) => {
+          scopeHiddenListeners.add(listener);
+          return () => scopeHiddenListeners.delete(listener);
+        },
+        () => slotIsHidden(options),
+        () => false,
+      );
+      return hidden ? null : h(Component, props);
+    }
+
+    function installSlotScopeGuard(ctx) {
+      const slots = ctx.slots;
+      if (slots === undefined || slots.__dshScopeGuard === true) return;
+      const register = slots.register;
+      if (typeof register !== 'function') return;
+      const wrap = (options, component) => {
+        return typeof component === 'function'
+          ? function ScopedSlot(props) {
+            return h(ScopeSlotGuard, { ...props, options, Component: component });
+          }
+          : component;
+      };
+      slots.register = function registerScoped(options, component) {
+        return register.call(slots, options, wrap(options, component));
+      };
+      const registerFactory = slots.registerFactory;
+      if (typeof registerFactory === 'function') {
+        slots.registerFactory = function registerFactoryScoped(options, component) {
+          return registerFactory.call(slots, options, wrap(options, component));
+        };
+      }
+      // Entries registered before this plugin loaded (persona/composer controls are
+      // mounted early) never pass through the wrapper above. Wrap them lazily at the
+      // renderer's read boundary instead of keeping a per-plugin selector table.
+      const core = slots._core;
+      if (core && typeof core.entriesOfSlot === 'function' && core.__dshScopeReadGuard !== true) {
+        const entriesOfSlot = core.entriesOfSlot.bind(core);
+        core.entriesOfSlot = function scopedEntriesOfSlot(key) {
+          const entries = entriesOfSlot(key);
+          if (!Array.isArray(entries)) return entries;
+          return entries.map((entry) => {
+            if (!entry || entry.__dshScopeWrapped === true) return entry;
+            const Component = entry.component;
+            if (Component === null || Component === undefined) return entry;
+            const wrapped = function ScopedExistingSlot(props) {
+              return h(ScopeSlotGuard, { ...props, options: entry.options, Component });
+            };
+            try {
+              entry.component = wrapped;
+              entry.__dshScopeWrapped = true;
+              return entry;
+            } catch {
+              return { ...entry, component: wrapped, __dshScopeWrapped: true };
+            }
+          });
+        };
+        Object.defineProperty(core, '__dshScopeReadGuard', { value: true, enumerable: false });
+      }
+      Object.defineProperty(slots, '__dshScopeGuard', { value: true, enumerable: false });
+    }
+
+    function installContextMenuGuard(ctx) {
+      const menus = ctx.contextMenus;
+      if (menus === undefined || menus.__dshScopeGuard === true) return;
+      const register = menus.register;
+      if (typeof register !== 'function') return;
+      menus.register = function registerScopedMenu(options) {
+        const resolve = options?.resolve;
+        if (typeof resolve !== 'function') return register.call(menus, options);
+        return register.call(menus, {
+          ...options,
+          resolve: async (...args) => {
+            const items = await resolve(...args);
+            if (!Array.isArray(items)) return items;
+            return items.filter((item) => !slotIsHidden({ key: item?.key, id: item?.id }));
+          },
+        });
+      };
+      Object.defineProperty(menus, '__dshScopeGuard', { value: true, enumerable: false });
+    }
+
     const LABEL = { on: '开', off: '关' };
     const COLOR = {
       on: 'var(--dsw-alias-state-success-primary)',
@@ -545,7 +699,7 @@ window.__ModuleLoader__.load({
         h('div', null,
           h('div', { style: { fontSize: '15px', fontWeight: 600, color: theme.text } }, '第三方插件作用域'),
           h('div', { style: { marginTop: '4px', color: theme.muted, lineHeight: 1.65 } },
-            '类型按插件描述自动判定：工具、模型、提示词等会随会话变化的是“会话级”；壁纸、界面、管理等只在全局生效的是“仅全局”。开关只改“这一层”，右侧文字说明它当前是跟随上一层还是本层已固定。'),
+            '类型按插件描述自动判定：工具、模型、提示词等会随会话变化的是“会话级”；壁纸、界面、管理、远程连接类只在全局生效的是“仅全局”。远程/隧道插件固定全局，避免关掉会话时把连接通道一起关掉。开关只改“这一层”，右侧文字说明它当前是跟随上一层还是本层已固定。'),
           message
             ? h('div', { style: { marginTop: '6px', fontSize: '12px', color: theme.warn } }, message)
             : null,
@@ -671,6 +825,8 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'contextMenus'],
       apply(ctx) {
+        installSlotScopeGuard(ctx);
+        installContextMenuGuard(ctx);
         ctx.slots.inject('plugins.tab', () => ctx.slots.register({
           name: 'plugins.tab',
           id: 'plugin-scopes',
@@ -683,6 +839,12 @@ window.__ModuleLoader__.load({
           order: 30,
           label: '插件作用域',
         }, NewSessionScope));
+        ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
+          name: 'conversation.input.left',
+          id: 'plugin-scopes-client-ui',
+          order: 900,
+          inject: (sessionId) => ({ sessionId }),
+        }, ClientUiHider));
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
           name: 'shell.overlay',
           id: 'plugin-scopes-dialog',

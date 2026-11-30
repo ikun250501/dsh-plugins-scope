@@ -27,6 +27,8 @@ const HIDDEN_HOOK = Symbol.for('dsh.plugin-scopes.hidden-hook');
 const PROMPT_PATCH_MARK = Symbol.for('dsh.plugin-scopes.prompt-patch-v2');
 const HIDDEN_PLUGINS_HOOK = Symbol.for('dsh.plugin-scopes.hidden-plugins');
 const SECTION_OWNERS = Symbol.for('dsh.plugin-scopes.section-owners');
+const COMMAND_OWNERS = Symbol.for('dsh.plugin-scopes.command-owners');
+const COMMAND_PATCH_MARK = Symbol.for('dsh.plugin-scopes.command-patch');
 const CONTEXT_OWNERS = Symbol.for('dsh.plugin-scopes.context-owners');
 const STREAM_PATCH_MARK = Symbol.for('dsh.plugin-scopes.stream-patch-v1');
 const SKILL_PATCH_MARK = Symbol.for('dsh.plugin-scopes.skill-patch-v1');
@@ -110,7 +112,7 @@ function resolveProfileDir() {
       const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
       const bundles = pkg.dsh?.profile?.bundles ?? [];
       const deps = pkg.dependencies ?? {};
-      if (bundles.includes('dsh-plugins-scope') || deps['dsh-plugins-scope'] || bundles.includes('dsh-plugin-scope') || deps['dsh-plugin-scope']) return dir;
+      if (bundles.includes('dsh-plugins-scope') || deps['dsh-plugins-scope'] || bundles.includes('dsh-plugin-scope') || deps['dsh-plugin-scope'] || bundles.includes('dsh-scope-manager') || deps['dsh-scope-manager']) return dir;
     } catch {
       /* not a profile */
     }
@@ -235,7 +237,23 @@ function packageDescription(dir) {
   }
 }
 
+const FORCE_GLOBAL_NAME = /remote|远程|relay|tunnel/i;
+
+function packageName(dir) {
+  try {
+    return String(JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).name || '');
+  } catch {
+    return '';
+  }
+}
+
 function describeScope(dir) {
+  const name = packageName(dir);
+  // Remote-access / tunnel plugins are infrastructure: turning them off for a
+  // single session would cut the very channel used to reach that session. They
+  // must stay global-only regardless of what their description says.
+  if (FORCE_GLOBAL_NAME.test(name))
+    return { decision: false, category: 'global', forceGlobal: true, reason: `远程连接/基础设施插件（${name}），固定全局` };
   const text = packageDescription(dir);
   if (!text) return { decision: null, category: 'unknown', reason: '没有描述' };
   const agentHits = AGENT_HINTS.filter((word) => hintHit(text, word));
@@ -738,6 +756,53 @@ function makeService(ctx) {
     return names;
   }
 
+function clientSlotIds(dir) {
+  const files = ['client.js', 'lib/client.js', 'dist/client.js', 'client/index.js'];
+  const ids = new Set();
+  let source = '';
+  for (const file of files) {
+    try { source = fs.readFileSync(path.join(dir, file), 'utf8'); break; } catch { /* try next entry */ }
+  }
+  if (!source) return [];
+  // Client UI is registered through `ctx.slots.register/inject({ id, key, name }, ...)`.
+  // The id is stable per entry, so scan it once per package instead of asking the
+  // user (or the plugin author) to maintain a per-plugin DOM selector.
+  for (const call of source.matchAll(/slots\.(?:register|registerFactory|inject)\s*\(/g)) {
+    const tail = source.slice(call.index, call.index + 900);
+    const id = tail.match(/\bid\s*:\s*['"]([^'"]+)['"]/);
+    if (id?.[1]) ids.add(id[1]);
+    const key = tail.match(/\bkey\s*:\s*['"]([^'"]+)['"]/);
+    if (key?.[1]) ids.add(key[1]);
+  }
+  return [...ids];
+}
+
+  function commandNames(dir) {
+    const names = new Set();
+    for (const file of walkSources(dir)) {
+      let text;
+      try {
+        if (fs.statSync(file).size > 8_000_000) continue;
+        text = fs.readFileSync(file, 'utf8');
+      } catch { continue; }
+      for (const call of text.matchAll(/\.register\s*\(\s*\{/g)) {
+        const head = text.slice(Math.max(0, call.index - 120), call.index);
+        if (!/commands/.test(head)) continue;
+        const tail = text.slice(call.index, call.index + 700);
+        const name = tail.match(/\bname\s*:\s*['"]([^'"]+)['"]/);
+        if (name?.[1]) names.add(name[1]);
+      }
+    }
+    return [...names];
+  }
+
+  function staticCommandOwner(name) {
+    for (const row of rowsCached()) {
+      if ((row.commands ?? []).includes(name)) return row.key;
+    }
+    return undefined;
+  }
+
   function buildRows() {
     const { deps, bundles } = profileDeps();
     const base = baseToolNames();
@@ -764,7 +829,7 @@ function makeService(ctx) {
       const runtimeContexts = attrStore().contexts.get(pkg);
       const contexts = runtimeContexts?.size ? [...new Set([...staticContexts, ...runtimeContexts.keys()])] : staticContexts;
       const capability = tools.length > 0 || prompts.length > 0 || contexts.length > 0;
-      const scoped = PROTECTED.has(pkg) ? false : (desc.decision ?? capability);
+      const scoped = PROTECTED.has(pkg) || desc.forceGlobal ? false : (desc.decision ?? capability);
       const axes = [tools.length, prompts.length, contexts.length].filter((count) => count > 0).length;
       const kind = !capability ? 'global' : axes > 1 ? 'mixed' : tools.length > 0 ? 'tools' : prompts.length > 0 ? 'prompt' : 'context';
       rows.push({
@@ -780,6 +845,9 @@ function makeService(ctx) {
         category: PROTECTED.has(pkg) ? 'global' : desc.category,
         reason: PROTECTED.has(pkg) ? '基础插件，不参与作用域' : desc.reason,
         protected: PROTECTED.has(pkg),
+        forceGlobal: desc.forceGlobal === true,
+        clientIds: clientSlotIds(dir),
+        commands: commandNames(dir),
       });
     }
     // Central attribution pass: observed tool names that no row has claimed yet
@@ -816,7 +884,7 @@ function makeService(ctx) {
     }
     for (const row of rows) {
       row.capability = row.tools.length > 0 || row.promptSections.length > 0 || (row.promptContexts?.length ?? 0) > 0;
-      row.scoped = !row.protected && (row.descScope === true || row.capability);
+      row.scoped = !row.protected && !row.forceGlobal && (row.descScope === true || row.capability);
       const axes = [row.tools.length, row.promptSections.length, row.promptContexts?.length ?? 0].filter((count) => count > 0).length;
       row.kind = !row.capability ? 'global' : axes > 1 ? 'mixed' : row.tools.length > 0 ? 'tools' : row.promptSections.length > 0 ? 'prompt' : 'context';
     }
@@ -966,7 +1034,11 @@ function makeService(ctx) {
 
   function hiddenPluginsForSession(sessionId, store) {
     const rows = rowsCached();
-    const workspaceId = workspaceIdForSession(sessionId);
+    // Agent ids are commonly `session-<uuid>` while storage keys use the bare
+    // uuid. Normalize once so every capability (tools, prompts, skills,
+    // commands, stream hooks) sees the same override.
+    const sid = canonicalSessionId(ctx, sessionId) ?? sessionId;
+    const workspaceId = workspaceIdForSession(sid);
     const hidden = new Set();
     for (const row of rows) {
       if (!row.capability) continue;
@@ -985,11 +1057,12 @@ function makeService(ctx) {
   // skipped for sessions where the row is off. Only session-scoped rows qualify.
   function hiddenPackagesForSession(sessionId, store) {
     const rows = rowsCached();
-    const workspaceId = workspaceIdForSession(sessionId);
+    const sid = canonicalSessionId(ctx, sessionId) ?? sessionId;
+    const workspaceId = workspaceIdForSession(sid);
     const hidden = new Set();
     for (const row of rows) {
       if (!row.scoped) continue;
-      if (effective(ctx, store, row.key, workspaceId, sessionId) === 'off') hidden.add(row.key);
+      if (effective(ctx, store, row.key, workspaceId, sid) === 'off') hidden.add(row.key);
     }
     return hidden;
   }
@@ -1108,6 +1181,65 @@ function makeService(ctx) {
     }
   }
 
+  function commandOwnerMap() {
+    if (!globalThis[COMMAND_OWNERS]) globalThis[COMMAND_OWNERS] = new Map();
+    return globalThis[COMMAND_OWNERS];
+  }
+
+  // Commands are a separate capability from tools/prompts: a plugin can be off
+  // for a session yet still be discoverable in the slash menu unless the
+  // command runtime is filtered too. Attribute registration by stack, then
+  // filter list/find/execute for the exact agent.
+  function installCommandFilter() {
+    const commands = ctx.get?.('commands');
+    if (!commands) return;
+    const proto = Object.getPrototypeOf(commands);
+    if (!proto || proto[COMMAND_PATCH_MARK]) return;
+    const originalRegister = proto.register;
+    if (typeof originalRegister !== 'function') return;
+    Object.defineProperty(proto, COMMAND_PATCH_MARK, { value: true, enumerable: false });
+    proto.register = function patchedCommandRegister(definition) {
+      try {
+        const pkg = packageFromStack(new Error().stack);
+        if (definition?.name && pkg) commandOwnerMap().set(String(definition.name), pkg);
+      } catch { /* attribution is best effort */ }
+      return originalRegister.call(this, definition);
+    };
+    const originalList = proto.list;
+    if (typeof originalList === 'function') {
+      proto.list = function patchedCommandList(agent) {
+        const list = originalList.call(this, agent);
+        try {
+          const hidden = hiddenPluginsForSession(agent?.id, readStore());
+          if (!hidden.size) return list;
+          const owners = commandOwnerMap();
+          return list.filter((item) => !hidden.has(owners.get(String(item.name)) ?? staticCommandOwner(String(item.name))));
+        } catch { return list; }
+      };
+    }
+    const originalFind = proto.find;
+    if (typeof originalFind === 'function') {
+      proto.find = function patchedCommandFind(agent, name) {
+        try {
+          const hidden = hiddenPluginsForSession(agent?.id, readStore());
+          if (hidden.has(commandOwnerMap().get(String(name)) ?? staticCommandOwner(String(name)))) return undefined;
+        } catch { /* never break lookup */ }
+        return originalFind.call(this, agent, name);
+      };
+    }
+    const originalExecute = proto.execute;
+    if (typeof originalExecute === 'function') {
+      proto.execute = function patchedCommandExecute(agent, line, ...rest) {
+        try {
+          const name = String(line).replace(/^\//, '').trim().split(/\s+/, 1)[0];
+          const hidden = hiddenPluginsForSession(agent?.id, readStore());
+          if (hidden.has(commandOwnerMap().get(name) ?? staticCommandOwner(name))) return undefined;
+        } catch { /* never break execution */ }
+        return originalExecute.call(this, agent, line, ...rest);
+      };
+    }
+  }
+
   function installSectionFilter() {
     const proto = Object.getPrototypeOf(ctx.systemPrompt);
     if (!proto) return;
@@ -1168,6 +1300,15 @@ function makeService(ctx) {
         const owners = sectionOwnerMap();
         const staticOwners = staticSectionOwners(rowsCached());
         const sections = (assembly.sections ?? []).filter((section) => {
+          const name = String(section.name ?? '');
+          // A plugin can inject a section directly into the assembled prompt
+          // without registering it through systemPrompt.section (dsh-purge does
+          // exactly that). Its section name is still the package name, so match
+          // it against hidden packages as a last line of defence.
+          if (hidden.has(name)) return false;
+          for (const pkg of hidden) {
+            if (name.startsWith(`${pkg}:`) || name.startsWith(`${pkg}/`)) return false;
+          }
           const owner = owners.get(section.name);
           if (owner && matchesHidden(owner, hidden)) return false;
           const key = staticOwners.get(section.name);
@@ -1176,6 +1317,11 @@ function makeService(ctx) {
         const contextOwners = contextOwnerMap();
         const staticContexts = staticContextOwners(rowsCached());
         const contexts = (assembly.contexts ?? []).filter((entry) => {
+          const name = String(entry.name ?? '');
+          if (hidden.has(name)) return false;
+          for (const pkg of hidden) {
+            if (name.startsWith(`${pkg}:`) || name.startsWith(`${pkg}/`)) return false;
+          }
           const owner = contextOwners.get(entry.name);
           if (owner && matchesHidden(owner, hidden)) return false;
           const key = staticContexts.get(entry.name);
@@ -1227,6 +1373,7 @@ function makeService(ctx) {
       const thisArg =
         args.length > 0 && (typeof args[0] === 'object' || typeof args[0] === 'function') ? args[0] : null;
       const nameIndex = thisArg ? 1 : 0;
+      if (args[nameIndex] === 'system-prompt/assemble') return original.apply(this, args);
       if (args[nameIndex] !== 'llm/stream') return original.apply(this, args);
       const inner = args[args.length - 1];
       const listenerArgs = args.slice(nameIndex + 1, args.length - 1);
@@ -1299,6 +1446,8 @@ function makeService(ctx) {
           managed: managedSet.has(row.key),
           composable: row.scoped && !composable(row.key),
           tools: row.tools,
+          clientIds: row.clientIds ?? [],
+        commands: row.commands ?? [],
           promptSections: [],
           promptContexts: [],
           global: on ? 'on' : 'off',
@@ -1333,6 +1482,8 @@ function makeService(ctx) {
       return {
         key: row.key,
         name: row.name,
+        clientIds: row.clientIds ?? [],
+        commands: row.commands ?? [],
         scoped: row.scoped,
         capability: row.capability,
         kind: row.kind,
@@ -1432,6 +1583,11 @@ function makeService(ctx) {
     }
     writeStore(store);
     cache.delete('rows');
+    // A scope change alters the effective slash-command list without
+    // registering/unregistering anything. Notify observers so an open composer
+    // refetches instead of showing a stale command until reload.
+    try { ctx.emit?.('commands/change'); } catch { /* event surface may differ */ }
+    try { ctx.get?.('commands')?.emit?.('commands/change'); } catch { /* best effort */ }
     return stateFor({ workspaceId: level === 'workspace' ? id : undefined, sessionId: level === 'session' ? id : undefined });
   }
 
@@ -1605,7 +1761,7 @@ function makeService(ctx) {
     throw new Error(`unknown op ${op}`);
   }
 
-  return { collectObserved, rowsCached, stateFor, setValue, handleRequest, hiddenByName, installResolveFilter, installSectionFilter, installSkillFilter, installStreamFilter, installComposeMount };
+  return { collectObserved, rowsCached, stateFor, setValue, handleRequest, hiddenByName, installResolveFilter, installSectionFilter, installCommandFilter, installSkillFilter, installStreamFilter, installComposeMount };
 }
 
 export function apply(ctx) {
@@ -1617,6 +1773,7 @@ export function apply(ctx) {
   }
   try {
     service.installSectionFilter();
+    try { service.installCommandFilter(); } catch { /* keep the plugin usable even if command filtering cannot be installed */ }
   } catch {
     /* keep the plugin usable even if prompt filtering cannot be installed */
   }

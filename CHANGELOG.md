@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.0
+
+- 新增通用客户端 UI 作用域过滤：包装 `ctx.slots.register/registerFactory` 与 `contextMenus`，按注册包隐藏整个插件 UI；不再为单个插件写 CSS。
+- 服务端扫描每个包的 `client.js` slot id，写入 `clientIds`；修复无 `key` 的 UI（如 `persona-dock`、`windows-mcp-computer-use`）。
+- 新增命令（commands）作用域：静态扫描 + 运行期 owner，关闭后 `/purge` 等命令从列表、查找、执行三处消失。
+- 修复 `hiddenForSession()` 使用未定义 `sid` 导致所有 turn 报 `sid is not defined`。
+- `dsh-harness-remote`、`@linxin666/dsh-remote-web-ui` 判定为仅全局，不参与会话/工作区开关；它们的 13 个远程工具是 Agent 控制面，不是会话插件。
+- 修复 profile 解析对旧依赖名 `dsh-scope-manager` 的回退。
+
 ## 0.5.2
 
 - 分叉会话与子代理沿父链继承父会话的覆盖值（不复制）；父会话归档仍可解析，删除后回落到工作区。
