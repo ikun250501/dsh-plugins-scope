@@ -19,7 +19,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const name = 'plugin-scopes';
-export const inject = ['tools', 'systemPrompt', 'webServer', 'workspaceRegistry', 'sessions', 'agents'];
+export const inject = ['connection', 'tools', 'systemPrompt', 'webServer', 'workspaceRegistry', 'sessions', 'agents'];
 
 const API_PATH = '/plugin-scopes/api';
 const PATCH_MARK = Symbol.for('dsh.plugin-scopes.resolve-patch');
@@ -1711,9 +1711,16 @@ export function apply(ctx) {
       kind: 'exact',
       path: API_PATH,
       handler: (req, res) => {
-        // 0.2.2 has no host admission fence for this route. A custom header cannot
-        // be set cross-origin without a CORS preflight, and the preflight is not
-        // answered here, so a random web page cannot submit scope changes.
+        // Apply DSH's Host/Origin and browser/API authentication fence before
+        // touching the request. The custom header below remains defense in depth.
+        const connection = ctx.get('connection') ?? ctx.connection;
+        const rejection = connection?.requestRejection?.(req);
+        if (rejection !== undefined) {
+          res.statusCode = rejection;
+          res.setHeader('content-type', 'application/json; charset=utf-8');
+          res.end(JSON.stringify({ ok: false, error: 'connection rejected' }));
+          return;
+        }
         const uiHeader = req.headers['x-dsh-scope-ui'];
         const origin = req.headers.origin;
         if (req.method !== 'POST' || uiHeader !== '1') {

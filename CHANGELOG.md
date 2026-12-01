@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.4
+
+- Web API 接入 DSH `connection.requestRejection`：在自定义头校验前先做 Host/Origin 与浏览器/API 认证，解决市场 listing 的安全警告。
+- 保留 POST + `x-dsh-scope-ui` + 同 Host Origin 作为纵深防御。
 ## 0.6.3
 
 - 会话级命令过滤：关闭插件后，它注册的 `/命令` 不再出现在输入提示，也不能执行。

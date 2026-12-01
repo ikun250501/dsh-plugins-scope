@@ -61,7 +61,7 @@ The plugin patches DSH internals:
 - `SkillsService.list` / `get`
 - `EventsService.waterfall` (only `llm/stream`)
 - client slots / commands (filtered by package; terminal/pty exempt)
-- `plugin-scopes/api` (POST + custom header)
+- `plugin-scopes/api` (`connection.requestRejection` + POST + custom header)
 
 These are internal implementations, not a stable public API. A DSH upgrade may break them. After upgrading DSH, verify in a throwaway session that turning a plugin off really removes its tools/prompts.
 
