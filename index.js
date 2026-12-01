@@ -18,7 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const name = 'plugin-scopes';
-export const inject = ['tools', 'systemPrompt', 'webServer', 'workspaceRegistry', 'sessions', 'agents', 'agentPresets'];
+export const inject = ['tools', 'systemPrompt', 'webServer', 'workspaceRegistry', 'sessions', 'agents', 'agentPresets', 'agentLoop'];
 
 const API_PATH = '/plugin-scopes/api';
 const PATCH_MARK = Symbol.for('dsh.plugin-scopes.resolve-patch');
@@ -27,14 +27,14 @@ const HIDDEN_HOOK = Symbol.for('dsh.plugin-scopes.hidden-hook');
 const PROMPT_PATCH_MARK = Symbol.for('dsh.plugin-scopes.prompt-patch-v2');
 const HIDDEN_PLUGINS_HOOK = Symbol.for('dsh.plugin-scopes.hidden-plugins');
 const SECTION_OWNERS = Symbol.for('dsh.plugin-scopes.section-owners');
-const COMMAND_OWNERS = Symbol.for('dsh.plugin-scopes.command-owners');
-const COMMAND_PATCH_MARK = Symbol.for('dsh.plugin-scopes.command-patch');
 const CONTEXT_OWNERS = Symbol.for('dsh.plugin-scopes.context-owners');
 const STREAM_PATCH_MARK = Symbol.for('dsh.plugin-scopes.stream-patch-v1');
 const SKILL_PATCH_MARK = Symbol.for('dsh.plugin-scopes.skill-patch-v1');
 const COMPOSE_MARK = Symbol.for('dsh.plugin-scopes.compose-mount-v1');
 const STREAM_HOOK = Symbol.for('dsh.plugin-scopes.stream-hook');
 const STREAM_STATS = Symbol.for('dsh.plugin-scopes.stream-stats');
+const COMMAND_PATCH_MARK = Symbol.for('dsh.plugin-scopes.command-patch-v1');
+const COMMAND_OWNERS = Symbol.for('dsh.plugin-scopes.command-owners');
 
 // Bundles that other parts of the profile depend on (base loading, the web shell,
 // the betterSidebar provider, or this manager). Turning these off breaks boot, so
@@ -45,6 +45,7 @@ const PROTECTED = new Set([
   '@linxin666/dsh-web-ui-all',
   'dsh-plugins-scope',
   'dsh-plugin-scope',
+  'dsh-scope-manager',
 ]);
 
 // Package-name words too generic to prove tool ownership. Without this, a plugin
@@ -131,7 +132,7 @@ function storageFile() {
 }
 
 function readStore() {
-  const empty = { version: 1, global: {}, workspaces: {}, sessions: {}, types: {}, observed: [], managed: [] };
+  const empty = { version: 1, global: {}, workspaces: {}, sessions: {}, presets: {}, defaultPreset: null, types: {}, observed: [], managed: [] };
   try {
     const raw = JSON.parse(fs.readFileSync(storageFile(), 'utf8'));
     return {
@@ -186,7 +187,7 @@ function packageDir(pkgName) {
 
 function isThirdParty(pkgName) {
   if (pkgName.startsWith('@deepseek-ai/')) return false;
-  if (pkgName === 'dsh-plugins-scope' || pkgName === 'dsh-plugin-scope' || pkgName === 'dsh-scope-probe') return false;
+  if (pkgName === 'dsh-plugins-scope' || pkgName === 'dsh-plugin-scope' || pkgName === 'dsh-scope-manager' || pkgName === 'dsh-scope-probe') return false;
   return true;
 }
 
@@ -237,23 +238,7 @@ function packageDescription(dir) {
   }
 }
 
-const FORCE_GLOBAL_NAME = /remote|远程|relay|tunnel/i;
-
-function packageName(dir) {
-  try {
-    return String(JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).name || '');
-  } catch {
-    return '';
-  }
-}
-
 function describeScope(dir) {
-  const name = packageName(dir);
-  // Remote-access / tunnel plugins are infrastructure: turning them off for a
-  // single session would cut the very channel used to reach that session. They
-  // must stay global-only regardless of what their description says.
-  if (FORCE_GLOBAL_NAME.test(name))
-    return { decision: false, category: 'global', forceGlobal: true, reason: `远程连接/基础设施插件（${name}），固定全局` };
   const text = packageDescription(dir);
   if (!text) return { decision: null, category: 'unknown', reason: '没有描述' };
   const agentHits = AGENT_HINTS.filter((word) => hintHit(text, word));
@@ -306,6 +291,76 @@ function recordRuntime(kind, name) {
   } catch {
     /* attribution is best effort */
   }
+}
+
+// Client slots and commands are registered from the plugin's client source. They
+// are not visible through the server bundle patch, so scan only their literal
+// ids/keys. Dynamic ids are deliberately ignored: a wrong owner is worse than a
+// missed hide.
+const CLIENT_SLOT_CALL = /(?:slots?\.(?:register|registerFactory|inject)|slots\.register)\s*\(/g;
+const COMMAND_CALL = /commands?\.register\s*\(/g;
+
+function literalMap(text) {
+  const map = new Map();
+  for (const m of text.matchAll(/(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*['"`]([^'"`]{1,180})['"`]/g)) map.set(m[1], m[2]);
+  return map;
+}
+
+function literalValue(raw, constants) {
+  const text = String(raw ?? '').trim();
+  const m = /^(?:'([^']*)'|"([^"]*)"|`([^`]*)`|([A-Za-z_$][\w$]*))$/.exec(text);
+  if (!m) return undefined;
+  const value = m[1] ?? m[2] ?? m[3] ?? constants.get(m[4]);
+  return typeof value === 'string' && value.length > 0 && value.length <= 180 ? value : undefined;
+}
+
+function clientSlotIds(dir) {
+  const out = new Set();
+  for (const file of walkSources(dir)) {
+    let text;
+    try {
+      if (fs.statSync(file).size > 2_500_000) continue;
+      text = fs.readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    if (!/slots?\.(?:register|registerFactory|inject)|slots\.register/.test(text)) continue;
+    const constants = literalMap(text);
+    for (const call of text.matchAll(CLIENT_SLOT_CALL)) {
+      const windowText = text.slice(call.index, call.index + 900);
+      let id;
+      for (const m of windowText.matchAll(/\b(?:id|key)\s*:\s*([^,}\n]+)/g)) {
+        const value = literalValue(m[1], constants);
+        if (value) { out.add(value); id ??= value; }
+      }
+      const cm = /\}\s*,\s*([A-Za-z_$][\w$]*)\s*\)/.exec(windowText);
+      if (id && cm && !/^(?:h|React|createElement)$/.test(cm[1])) out.add(`#${id}#${cm[1]}`);
+    }
+  }
+  return [...out].slice(0, 300);
+}
+
+function commandNames(dir) {
+  const out = new Set();
+  for (const file of walkSources(dir)) {
+    let text;
+    try {
+      if (fs.statSync(file).size > 2_500_000) continue;
+      text = fs.readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    if (!/commands?\.register\s*\(/.test(text)) continue;
+    const constants = literalMap(text);
+    for (const call of text.matchAll(COMMAND_CALL)) {
+      const windowText = text.slice(call.index, call.index + 500);
+      for (const m of windowText.matchAll(/\bname\s*:\s*([^,}\n]+)/g)) {
+        const value = literalValue(m[1], constants);
+        if (value && /^[a-z][a-z0-9:_-]{1,80}$/i.test(value)) out.add(value);
+      }
+    }
+  }
+  return [...out].slice(0, 200);
 }
 
 // Only a package with a bundle patch can be switched on/off at the loader level.
@@ -756,53 +811,6 @@ function makeService(ctx) {
     return names;
   }
 
-function clientSlotIds(dir) {
-  const files = ['client.js', 'lib/client.js', 'dist/client.js', 'client/index.js'];
-  const ids = new Set();
-  let source = '';
-  for (const file of files) {
-    try { source = fs.readFileSync(path.join(dir, file), 'utf8'); break; } catch { /* try next entry */ }
-  }
-  if (!source) return [];
-  // Client UI is registered through `ctx.slots.register/inject({ id, key, name }, ...)`.
-  // The id is stable per entry, so scan it once per package instead of asking the
-  // user (or the plugin author) to maintain a per-plugin DOM selector.
-  for (const call of source.matchAll(/slots\.(?:register|registerFactory|inject)\s*\(/g)) {
-    const tail = source.slice(call.index, call.index + 900);
-    const id = tail.match(/\bid\s*:\s*['"]([^'"]+)['"]/);
-    if (id?.[1]) ids.add(id[1]);
-    const key = tail.match(/\bkey\s*:\s*['"]([^'"]+)['"]/);
-    if (key?.[1]) ids.add(key[1]);
-  }
-  return [...ids];
-}
-
-  function commandNames(dir) {
-    const names = new Set();
-    for (const file of walkSources(dir)) {
-      let text;
-      try {
-        if (fs.statSync(file).size > 8_000_000) continue;
-        text = fs.readFileSync(file, 'utf8');
-      } catch { continue; }
-      for (const call of text.matchAll(/\.register\s*\(\s*\{/g)) {
-        const head = text.slice(Math.max(0, call.index - 120), call.index);
-        if (!/commands/.test(head)) continue;
-        const tail = text.slice(call.index, call.index + 700);
-        const name = tail.match(/\bname\s*:\s*['"]([^'"]+)['"]/);
-        if (name?.[1]) names.add(name[1]);
-      }
-    }
-    return [...names];
-  }
-
-  function staticCommandOwner(name) {
-    for (const row of rowsCached()) {
-      if ((row.commands ?? []).includes(name)) return row.key;
-    }
-    return undefined;
-  }
-
   function buildRows() {
     const { deps, bundles } = profileDeps();
     const base = baseToolNames();
@@ -829,7 +837,7 @@ function clientSlotIds(dir) {
       const runtimeContexts = attrStore().contexts.get(pkg);
       const contexts = runtimeContexts?.size ? [...new Set([...staticContexts, ...runtimeContexts.keys()])] : staticContexts;
       const capability = tools.length > 0 || prompts.length > 0 || contexts.length > 0;
-      const scoped = PROTECTED.has(pkg) || desc.forceGlobal ? false : (desc.decision ?? capability);
+      const scoped = PROTECTED.has(pkg) ? false : (desc.decision ?? capability);
       const axes = [tools.length, prompts.length, contexts.length].filter((count) => count > 0).length;
       const kind = !capability ? 'global' : axes > 1 ? 'mixed' : tools.length > 0 ? 'tools' : prompts.length > 0 ? 'prompt' : 'context';
       rows.push({
@@ -838,6 +846,8 @@ function clientSlotIds(dir) {
         tools: [...new Set(tools)].sort(),
         promptSections: prompts,
         promptContexts: contexts,
+        clientIds: clientSlotIds(dir),
+        commands: commandNames(dir),
         kind,
         capability,
         scoped,
@@ -845,9 +855,6 @@ function clientSlotIds(dir) {
         category: PROTECTED.has(pkg) ? 'global' : desc.category,
         reason: PROTECTED.has(pkg) ? '基础插件，不参与作用域' : desc.reason,
         protected: PROTECTED.has(pkg),
-        forceGlobal: desc.forceGlobal === true,
-        clientIds: clientSlotIds(dir),
-        commands: commandNames(dir),
       });
     }
     // Central attribution pass: observed tool names that no row has claimed yet
@@ -884,7 +891,7 @@ function clientSlotIds(dir) {
     }
     for (const row of rows) {
       row.capability = row.tools.length > 0 || row.promptSections.length > 0 || (row.promptContexts?.length ?? 0) > 0;
-      row.scoped = !row.protected && !row.forceGlobal && (row.descScope === true || row.capability);
+      row.scoped = !row.protected && (row.descScope === true || row.capability);
       const axes = [row.tools.length, row.promptSections.length, row.promptContexts?.length ?? 0].filter((count) => count > 0).length;
       row.kind = !row.capability ? 'global' : axes > 1 ? 'mixed' : row.tools.length > 0 ? 'tools' : row.promptSections.length > 0 ? 'prompt' : 'context';
     }
@@ -929,13 +936,18 @@ function clientSlotIds(dir) {
   function managedPackagesForSession(sessionId) {
     const store = readStore()
     const managed = new Set(Array.isArray(store.managed) ? store.managed : [])
+    if (managed.size === 0) {
+      for (const row of rowsCached()) if (row.scoped) managed.add(row.key)
+    }
     if (managed.size === 0) return []
     const rows = rowsCached()
     const workspaceId = workspaceIdForSession(sessionId)
     const packages = []
     for (const row of rows) {
       if (!row.scoped || !managed.has(row.key)) continue
-      if (effective(ctx, store, row.key, workspaceId, sessionId) === 'on') packages.push(row.key)
+      if (effective(ctx, store, row.key, workspaceId, sessionId) !== 'on') continue
+      if (profileDeps().bundles.includes(row.key)) continue
+      packages.push(row.key)
     }
     return packages
   }
@@ -959,6 +971,7 @@ function clientSlotIds(dir) {
     }
   }
 
+  const ISOLATE_SERVICES = { 'dsh-ops': { opsSettings: true } }
   async function presetForPackages(packages) {
     const key = packages.join('|')
     if (composePresets.has(key)) return composePresets.get(key)
@@ -968,7 +981,7 @@ function clientSlotIds(dir) {
     await ctx.agentPresets.register({
       id,
       name: `作用域 ${packages.length} 个`,
-      plugins: packages.map((name) => ({ id: `scope:${name}`, name, config: bundleConfigFor(name) })),
+      plugins: packages.map((name) => ({ id: `scope:${name}`, name, config: bundleConfigFor(name), ...(ISOLATE_SERVICES[name] ? { isolate: ISOLATE_SERVICES[name] } : {}) })),
     })
     composePresets.set(key, id)
     return id
@@ -989,10 +1002,17 @@ function clientSlotIds(dir) {
           if (userSetup) await userSetup(agentCtx, agent)
           try {
             const id = agent?.id ?? sessionId
-            const packages = managedPackagesForSession(id)
-            if (packages.length > 0) {
-              const presetId = await presetForPackages(packages)
-              await ctx.agentPresets.mount(agentCtx, presetId)
+            const canonical = canonicalSessionId(ctx, id)
+            const scopeStore = readStore()
+            const chosen = scopeStore.presets?.[canonical] ?? scopeStore.defaultPreset
+            if (chosen) {
+              await ctx.agentPresets.select(agent, chosen)
+            } else {
+              const packages = managedPackagesForSession(id)
+              if (packages.length > 0) {
+                const presetId = await presetForPackages(packages)
+                await ctx.agentPresets.mount(agentCtx, presetId)
+              }
             }
           } catch (error) {
             console.error('[plugin-scopes] compose mount failed:', error)
@@ -1013,9 +1033,16 @@ function clientSlotIds(dir) {
       meta: { cwd: process.cwd(), origin: 'subagent' },
       setup: async (agentCtx, agent) => {
         if (basePreset) await ctx.agentPresets.select(agent, basePreset)
+        if (packages?.length) {
+          const presetId = await presetForPackages(packages)
+          await ctx.agentPresets.mount(agentCtx, presetId)
+        }
       },
     })
-    await new Promise((resolve) => setTimeout(resolve, 800))
+    if (basePreset) {
+      try { await ctx.agentPresets.select(handle.agent, basePreset) } catch (error) { console.error('[scope] select failed', error) }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2500))
     const agent = handle.agent
     const tools = (agent?.ctx?.tools?.definitions(agent) ?? []).map((d) => d.name)
     const composed = (() => {
@@ -1034,11 +1061,7 @@ function clientSlotIds(dir) {
 
   function hiddenPluginsForSession(sessionId, store) {
     const rows = rowsCached();
-    // Agent ids are commonly `session-<uuid>` while storage keys use the bare
-    // uuid. Normalize once so every capability (tools, prompts, skills,
-    // commands, stream hooks) sees the same override.
-    const sid = canonicalSessionId(ctx, sessionId) ?? sessionId;
-    const workspaceId = workspaceIdForSession(sid);
+    const workspaceId = workspaceIdForSession(sessionId);
     const hidden = new Set();
     for (const row of rows) {
       if (!row.capability) continue;
@@ -1057,12 +1080,11 @@ function clientSlotIds(dir) {
   // skipped for sessions where the row is off. Only session-scoped rows qualify.
   function hiddenPackagesForSession(sessionId, store) {
     const rows = rowsCached();
-    const sid = canonicalSessionId(ctx, sessionId) ?? sessionId;
-    const workspaceId = workspaceIdForSession(sid);
+    const workspaceId = workspaceIdForSession(sessionId);
     const hidden = new Set();
     for (const row of rows) {
       if (!row.scoped) continue;
-      if (effective(ctx, store, row.key, workspaceId, sid) === 'off') hidden.add(row.key);
+      if (effective(ctx, store, row.key, workspaceId, sessionId) === 'off') hidden.add(row.key);
     }
     return hidden;
   }
@@ -1141,6 +1163,65 @@ function clientSlotIds(dir) {
     };
   }
 
+  function commandOwnerMap() {
+    if (!globalThis[COMMAND_OWNERS]) globalThis[COMMAND_OWNERS] = new Map();
+    return globalThis[COMMAND_OWNERS];
+  }
+
+  function commandPackage(name) {
+    const key = String(name ?? '').replace(/^\//, '').split(/\s/)[0];
+    if (!key) return undefined;
+    const dynamic = commandOwnerMap().get(key);
+    if (dynamic) return dynamic;
+    for (const row of rowsCached()) {
+      if ((row.commands ?? []).includes(key)) return row.key;
+    }
+    return undefined;
+  }
+
+  function installCommandFilter() {
+    const commands = ctx.get('commands');
+    if (!commands || commands[COMMAND_PATCH_MARK]) return;
+    Object.defineProperty(commands, COMMAND_PATCH_MARK, { value: true, enumerable: false });
+    if (typeof commands.register === 'function') {
+      const originalRegister = commands.register;
+      commands.register = function registerWithOwner(def, ...rest) {
+        try {
+          const pkg = packageFromStack(new Error().stack);
+          const key = def?.name ?? def?.id;
+          if (pkg && key) commandOwnerMap().set(String(key), pkg);
+        } catch {
+          /* attribution is best effort */
+        }
+        return originalRegister.call(this, def, ...rest);
+      };
+    }
+    const visible = (name, agent) => {
+      const pkg = commandPackage(name);
+      if (!pkg) return true;
+      const agentId = agent?.id ?? agent?.agent?.id ?? agent;
+      if (!agentId) return true;
+      return !hiddenPackagesForSession(agentId, readStore()).has(pkg);
+    };
+    for (const method of ['list', 'find', 'execute']) {
+      const original = commands[method];
+      if (typeof original !== 'function') continue;
+      commands[method] = function filteredCommand(...args) {
+        if (method === 'list') {
+          const result = original.apply(this, args);
+          if (!Array.isArray(result)) return result;
+          return result.filter((entry) => visible(entry?.name ?? entry?.id, args[0]));
+        }
+        const name = method === 'find' ? (args[1] ?? args[0]?.name) : String(args[1] ?? args[0] ?? '').split(/\s/)[0];
+        if (!visible(name, args[0])) {
+          if (method === 'execute') throw new Error(`命令 ${name} 在当前会话已关闭`);
+          return undefined;
+        }
+        return original.apply(this, args);
+      };
+    }
+  }
+
   function installSkillFilter() {
     const skills = ctx.get('skills');
     if (!skills) return;
@@ -1177,65 +1258,6 @@ function clientSlotIds(dir) {
           /* never break skill lookup */
         }
         return result;
-      };
-    }
-  }
-
-  function commandOwnerMap() {
-    if (!globalThis[COMMAND_OWNERS]) globalThis[COMMAND_OWNERS] = new Map();
-    return globalThis[COMMAND_OWNERS];
-  }
-
-  // Commands are a separate capability from tools/prompts: a plugin can be off
-  // for a session yet still be discoverable in the slash menu unless the
-  // command runtime is filtered too. Attribute registration by stack, then
-  // filter list/find/execute for the exact agent.
-  function installCommandFilter() {
-    const commands = ctx.get?.('commands');
-    if (!commands) return;
-    const proto = Object.getPrototypeOf(commands);
-    if (!proto || proto[COMMAND_PATCH_MARK]) return;
-    const originalRegister = proto.register;
-    if (typeof originalRegister !== 'function') return;
-    Object.defineProperty(proto, COMMAND_PATCH_MARK, { value: true, enumerable: false });
-    proto.register = function patchedCommandRegister(definition) {
-      try {
-        const pkg = packageFromStack(new Error().stack);
-        if (definition?.name && pkg) commandOwnerMap().set(String(definition.name), pkg);
-      } catch { /* attribution is best effort */ }
-      return originalRegister.call(this, definition);
-    };
-    const originalList = proto.list;
-    if (typeof originalList === 'function') {
-      proto.list = function patchedCommandList(agent) {
-        const list = originalList.call(this, agent);
-        try {
-          const hidden = hiddenPluginsForSession(agent?.id, readStore());
-          if (!hidden.size) return list;
-          const owners = commandOwnerMap();
-          return list.filter((item) => !hidden.has(owners.get(String(item.name)) ?? staticCommandOwner(String(item.name))));
-        } catch { return list; }
-      };
-    }
-    const originalFind = proto.find;
-    if (typeof originalFind === 'function') {
-      proto.find = function patchedCommandFind(agent, name) {
-        try {
-          const hidden = hiddenPluginsForSession(agent?.id, readStore());
-          if (hidden.has(commandOwnerMap().get(String(name)) ?? staticCommandOwner(String(name)))) return undefined;
-        } catch { /* never break lookup */ }
-        return originalFind.call(this, agent, name);
-      };
-    }
-    const originalExecute = proto.execute;
-    if (typeof originalExecute === 'function') {
-      proto.execute = function patchedCommandExecute(agent, line, ...rest) {
-        try {
-          const name = String(line).replace(/^\//, '').trim().split(/\s+/, 1)[0];
-          const hidden = hiddenPluginsForSession(agent?.id, readStore());
-          if (hidden.has(commandOwnerMap().get(name) ?? staticCommandOwner(name))) return undefined;
-        } catch { /* never break execution */ }
-        return originalExecute.call(this, agent, line, ...rest);
       };
     }
   }
@@ -1300,15 +1322,6 @@ function clientSlotIds(dir) {
         const owners = sectionOwnerMap();
         const staticOwners = staticSectionOwners(rowsCached());
         const sections = (assembly.sections ?? []).filter((section) => {
-          const name = String(section.name ?? '');
-          // A plugin can inject a section directly into the assembled prompt
-          // without registering it through systemPrompt.section (dsh-purge does
-          // exactly that). Its section name is still the package name, so match
-          // it against hidden packages as a last line of defence.
-          if (hidden.has(name)) return false;
-          for (const pkg of hidden) {
-            if (name.startsWith(`${pkg}:`) || name.startsWith(`${pkg}/`)) return false;
-          }
           const owner = owners.get(section.name);
           if (owner && matchesHidden(owner, hidden)) return false;
           const key = staticOwners.get(section.name);
@@ -1317,11 +1330,6 @@ function clientSlotIds(dir) {
         const contextOwners = contextOwnerMap();
         const staticContexts = staticContextOwners(rowsCached());
         const contexts = (assembly.contexts ?? []).filter((entry) => {
-          const name = String(entry.name ?? '');
-          if (hidden.has(name)) return false;
-          for (const pkg of hidden) {
-            if (name.startsWith(`${pkg}:`) || name.startsWith(`${pkg}/`)) return false;
-          }
           const owner = contextOwners.get(entry.name);
           if (owner && matchesHidden(owner, hidden)) return false;
           const key = staticContexts.get(entry.name);
@@ -1373,7 +1381,6 @@ function clientSlotIds(dir) {
       const thisArg =
         args.length > 0 && (typeof args[0] === 'object' || typeof args[0] === 'function') ? args[0] : null;
       const nameIndex = thisArg ? 1 : 0;
-      if (args[nameIndex] === 'system-prompt/assemble') return original.apply(this, args);
       if (args[nameIndex] !== 'llm/stream') return original.apply(this, args);
       const inner = args[args.length - 1];
       const listenerArgs = args.slice(nameIndex + 1, args.length - 1);
@@ -1433,7 +1440,7 @@ function clientSlotIds(dir) {
       if (!row.capability && !row.scoped) {
         // Only-global plugins are not stored: their real switch is the profile's
         // bundle selection, so the UI must reflect that instead of a stale value.
-        const on = profileDeps().bundles.includes(row.key);
+        const on = row.protected ? true : profileDeps().bundles.includes(row.key);
         return {
           key: row.key,
           name: row.name,
@@ -1446,10 +1453,10 @@ function clientSlotIds(dir) {
           managed: managedSet.has(row.key),
           composable: row.scoped && !composable(row.key),
           tools: row.tools,
-          clientIds: row.clientIds ?? [],
-        commands: row.commands ?? [],
           promptSections: [],
           promptContexts: [],
+          clientIds: row.clientIds,
+          commands: row.commands,
           global: on ? 'on' : 'off',
           workspace: 'inherit',
           session: 'inherit',
@@ -1482,8 +1489,6 @@ function clientSlotIds(dir) {
       return {
         key: row.key,
         name: row.name,
-        clientIds: row.clientIds ?? [],
-        commands: row.commands ?? [],
         scoped: row.scoped,
         capability: row.capability,
         kind: row.kind,
@@ -1495,6 +1500,8 @@ function clientSlotIds(dir) {
         tools: row.tools,
         promptSections: row.promptSections,
         promptContexts: row.promptContexts ?? [],
+        clientIds: row.clientIds,
+        commands: row.commands,
         global: g === 'inherit' ? 'on' : g,
         workspace: w,
         session: s,
@@ -1516,6 +1523,8 @@ function clientSlotIds(dir) {
       /* ignore */
     }
     return {
+      preset: sessionId ? (store.presets?.[canonicalSessionId(ctx, sessionId)] ?? null) : null,
+      defaultPreset: store.defaultPreset ?? null,
       rows,
       workspaces,
       managed: store.managed,
@@ -1583,11 +1592,6 @@ function clientSlotIds(dir) {
     }
     writeStore(store);
     cache.delete('rows');
-    // A scope change alters the effective slash-command list without
-    // registering/unregistering anything. Notify observers so an open composer
-    // refetches instead of showing a stale command until reload.
-    try { ctx.emit?.('commands/change'); } catch { /* event surface may differ */ }
-    try { ctx.get?.('commands')?.emit?.('commands/change'); } catch { /* best effort */ }
     return stateFor({ workspaceId: level === 'workspace' ? id : undefined, sessionId: level === 'session' ? id : undefined });
   }
 
@@ -1712,7 +1716,113 @@ function clientSlotIds(dir) {
     return { managed: store.managed, application, restartRequired: application === 'restart-required' }
   }
 
+
+  async function probeCompose(sessionId) {
+    const packages = managedPackagesForSession(sessionId);
+    let preset = null, error = null;
+    try { preset = await presetForPackages(packages); } catch (e) { error = String(e?.message ?? e); }
+    return { sessionId, packages, preset, error, managed: readStore().managed };
+  }
+
+  async function probeAgents() {
+    const svc = ctx.agents;
+    const list = await (svc.list?.() ?? svc.all?.() ?? []);
+    const agents = Array.isArray(list) ? list : (list?.agents ?? []);
+    const out = [];
+    for (const agent of agents.slice(0, 6)) {
+      try {
+        const sp = agent.ctx.systemPrompt ?? ctx.get("systemPrompt");
+        const sym = Object.getOwnPropertySymbols(agent.ctx).find((x) => x.description === "dsh.scope");
+        const scope = sym ? agent.ctx[sym] : undefined;
+        const asm = await sp.assemble({ agent, scope });
+        out.push({ id: agent.id, sections: (asm?.sections ?? []).map((x) => x.name), contexts: (asm?.contexts ?? []).map((x) => x.name) });
+      } catch (e) { out.push({ id: agent.id, error: String(e?.message ?? e) }); }
+    }
+    return { agents: out };
+  }
+
+  async function probePresetMount() {
+    const presetId = `probe-persona-${randomUUID().slice(0, 8)}`;
+    await ctx.agentPresets.register({
+      id: presetId,
+      name: "probe persona",
+      plugins: [{ id: `scope:dsh-persona-dafeiyu`, name: "dsh-persona-dafeiyu", config: bundleConfigFor("dsh-persona-dafeiyu") }],
+    });
+    const sid = `session-${randomUUID()}`;
+    const h = await ctx.agents.create({
+      sessionId: sid,
+      meta: { cwd: process.cwd(), origin: "subagent" },
+      setup: async (agentCtx) => { await ctx.agentPresets.mount(agentCtx, presetId); },
+    });
+    await new Promise((r) => setTimeout(r, 400));
+    const sp = h.agent.ctx.systemPrompt ?? ctx.get("systemPrompt");
+    const sym = Object.getOwnPropertySymbols(h.agent.ctx).find((x) => x.description === "dsh.scope");
+    const scope = sym ? h.agent.ctx[sym] : undefined;
+    const asm = await sp.assemble({ agent: h.agent, scope });
+    const out = { presetId, sections: (asm?.sections ?? []).map((x) => x.name).filter((n) => n.includes("dafeiyu")) };
+    await h.dispose();
+    return out;
+  }
+
+  async function probeAgentMount() {
+    const mk = () => ctx.agents.create({ sessionId: `session-${randomUUID()}`, meta: { cwd: process.cwd(), origin: "subagent" } });
+    const ha = await mk();
+    const hb = await mk();
+    const fiber = await ha.agent.ctx.plugin({
+      inject: ["tools"],
+      apply(scoped) {
+        scoped.tools.register({
+          name: "scope_probe_marker",
+          description: "scope probe marker",
+          parameters: { type: "object", properties: {}, additionalProperties: false },
+          output: { schema: { type: "object" }, render: () => [{ type: "text", text: "probe" }] },
+          execute: async () => ({ ok: true }),
+        });
+        scoped.systemPrompt.section({
+          name: "scope_probe_prompt",
+          order: 999,
+          interpolate: false,
+          text: () => "SCOPE_PROBE_PROMPT",
+        });
+      },
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    const names = (agent) => (agent.ctx.tools.definitions(agent) ?? []).map((d) => d.name);
+    const out = { a: names(ha.agent).filter((n) => n === "scope_probe_marker"), b: names(hb.agent).filter((n) => n === "scope_probe_marker") };
+    try {
+      const sp = ha.agent.ctx.systemPrompt ?? ctx.get("systemPrompt");
+      let scope;
+      try { scope = ha.agent.ctx.get("scope"); out.scopeSvc = typeof scope; } catch (e) { out.scopeErr = String(e?.message ?? e); }
+      try { scope = scope ?? ha.agent.ctx.scope; } catch (e) { out.scopePropErr = String(e?.message ?? e); }
+      try { const sym = Object.getOwnPropertySymbols(ha.agent.ctx).find((x) => x.description === "dsh.scope"); if (sym) { scope = ha.agent.ctx[sym]; out.scopeSym = String(scope); } } catch (e) { out.scopeSymErr = String(e?.message ?? e); }
+      out.scope = typeof scope === "string" ? scope : (scope?.id ?? null);
+      const asm = await sp.assemble({ agent: ha.agent, scope });
+      out.aPrompt = (asm?.sections ?? []).map((x) => x.name).filter((n) => n.includes("scope_probe"));
+      try {
+        const persona = await import("file:///C:/Users/win11/.dsh/profiles/webtest2/node_modules/dsh-persona-dafeiyu/lib/index.js");
+        await ha.agent.ctx.plugin(persona);
+        await new Promise((r) => setTimeout(r, 200));
+        const asm2 = await sp.assemble({ agent: ha.agent, scope });
+        out.aPrompt2 = (asm2?.sections ?? []).map((x) => x.name).filter((n) => n.includes("dafeiyu") || n.includes("scope_probe"));
+        const symB = Object.getOwnPropertySymbols(hb.agent.ctx).find((x) => x.description === "dsh.scope");
+        const scopeB = symB ? hb.agent.ctx[symB] : undefined;
+        const spB = hb.agent.ctx.systemPrompt ?? ctx.get("systemPrompt");
+        const asmB = await spB.assemble({ agent: hb.agent, scope: scopeB });
+        out.bPrompt2 = (asmB?.sections ?? []).map((x) => x.name).filter((n) => n.includes("dafeiyu") || n.includes("scope_probe"));
+      } catch (e) { out.personaErr = String(e?.message ?? e); }
+    } catch (e) { out.promptError = String(e?.message ?? e); }
+    await fiber.dispose();
+    await ha.dispose();
+    await hb.dispose();
+    return out;
+  }
+
   async function handleRequest({ op, level, id, key, value, workspaceId, sessionId, preset, packages }) {
+    if (op === 'probe-mount' && process.env.DSH_SCOPE_PROBE === '1') return probeAgentMount();
+    if (op === 'probe-preset' && process.env.DSH_SCOPE_PROBE === '1') return probePresetMount();
+    if (op === 'probe-agents' && process.env.DSH_SCOPE_PROBE === '1') return probeAgents();
+    if (op === 'probe-compose' && process.env.DSH_SCOPE_PROBE === '1') return probeCompose(sessionId);
+    if (op === 'probe-hooks' && process.env.DSH_SCOPE_PROBE === '1') { const loop = ctx.get('agentLoop'); return { loop: !!loop, compose: !!globalThis[Symbol.for('dsh.plugin-scopes.compose-mount-v1')], fn: loop ? String(loop.initializeAgent).slice(0,120) : null, presets: (await ctx.agentPresets.list()).map((x)=>x.id) }; }
     if (op === 'state') return stateFor({ workspaceId, sessionId });
     if (op === 'skills') return skillListFor(sessionId);
     if (op === 'debug') return debugState(sessionId);
@@ -1745,6 +1855,23 @@ function clientSlotIds(dir) {
         }));
       return { manager: true, key, count: plugins.length, matches };
     }
+    if (op === 'set-default-preset') {
+      const store2 = readStore()
+      store2.defaultPreset = preset || null
+      writeStore(store2)
+      return { ...stateFor({}), defaultPreset: store2.defaultPreset }
+    }
+    if (op === 'set-preset') {
+      const store2 = readStore()
+      const sid = canonicalSessionId(ctx, id ?? sessionId)
+      if (!preset) delete store2.presets?.[sid]
+      else { if (!store2.presets) store2.presets = {}; store2.presets[sid] = preset }
+      writeStore(store2)
+      return { ...stateFor({ sessionId: sid }), sessionId: sid, preset: preset ?? null }
+    }
+    if (op === 'preset-inventory') {
+      return { inventory: await ctx.agentPresets.compositionInventory() };
+    }
     if (op === 'presets') {
       const listed = await ctx.agentPresets.list();
       const presets = Array.isArray(listed) ? listed : (listed?.presets ?? []);
@@ -1761,10 +1888,12 @@ function clientSlotIds(dir) {
     throw new Error(`unknown op ${op}`);
   }
 
-  return { collectObserved, rowsCached, stateFor, setValue, handleRequest, hiddenByName, installResolveFilter, installSectionFilter, installCommandFilter, installSkillFilter, installStreamFilter, installComposeMount };
+  return { collectObserved, rowsCached, stateFor, setValue, handleRequest, hiddenByName, installResolveFilter, installSectionFilter, installSkillFilter, installStreamFilter, installCommandFilter, installComposeMount };
 }
 
 export function apply(ctx) {
+  // Emergency kill switch: a broken manager must never keep the harness from booting.
+  if (process.env.DSH_SCOPE_DISABLE === '1') return;
   const service = makeService(ctx);
   try {
     service.installResolveFilter();
@@ -1773,7 +1902,6 @@ export function apply(ctx) {
   }
   try {
     service.installSectionFilter();
-    try { service.installCommandFilter(); } catch { /* keep the plugin usable even if command filtering cannot be installed */ }
   } catch {
     /* keep the plugin usable even if prompt filtering cannot be installed */
   }
@@ -1786,6 +1914,11 @@ export function apply(ctx) {
     service.installStreamFilter();
   } catch {
     /* keep the plugin usable even if llm/stream filtering cannot be installed */
+  }
+  try {
+    service.installCommandFilter();
+  } catch {
+    /* command filtering is best effort */
   }
   try {
     service.installComposeMount();
@@ -1810,6 +1943,31 @@ export function apply(ctx) {
       kind: 'exact',
       path: API_PATH,
       handler: (req, res) => {
+        // 0.2.2 has no host admission fence for this route. A custom header cannot
+        // be set cross-origin without a CORS preflight, and the preflight is not
+        // answered here, so a random web page cannot submit scope changes.
+        const uiHeader = req.headers['x-dsh-scope-ui'];
+        const origin = req.headers.origin;
+        if (req.method !== 'POST' || uiHeader !== '1') {
+          res.statusCode = 403;
+          res.setHeader('content-type', 'application/json; charset=utf-8');
+          res.end(JSON.stringify({ ok: false, error: 'forbidden' }));
+          return;
+        }
+        if (origin) {
+          try {
+            if (new URL(origin).host !== req.headers.host) {
+              res.statusCode = 403;
+              res.setHeader('content-type', 'application/json; charset=utf-8');
+              res.end(JSON.stringify({ ok: false, error: 'forbidden origin' }));
+              return;
+            }
+          } catch {
+            res.statusCode = 403;
+            res.end(JSON.stringify({ ok: false, error: 'forbidden origin' }));
+            return;
+          }
+        }
         const chunks = [];
         req.on('data', (chunk) => chunks.push(chunk));
         req.on('end', () => {

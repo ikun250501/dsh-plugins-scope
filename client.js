@@ -3,173 +3,19 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react');
     const h = React.createElement;
-    const { useState, useEffect, useCallback } = React;
+    const { useState, useEffect, useCallback, useSyncExternalStore } = React;
 
     const API = '/plugin-scopes/api';
 
     async function call(payload) {
       const response = await fetch(API, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'x-dsh-scope-ui': '1' },
         body: JSON.stringify(payload),
       });
       const body = await response.json();
       if (!body.ok) throw new Error(body.error ?? 'scope api failed');
       return body.data;
-    }
-
-    function ClientUiHider({ sessionId }) {
-      useEffect(() => {
-        if (!sessionId) return undefined;
-        let disposed = false;
-        const sync = async () => {
-          try {
-            const state = await call({ op: 'state', sessionId });
-            if (disposed) return;
-            const hidden = [];
-            const idToPackage = new Map();
-            for (const row of (state?.rows ?? [])) {
-              for (const id of (row?.clientIds ?? [])) {
-                if (typeof id === 'string' && id) idToPackage.set(id, row.key);
-              }
-              if (row?.effective !== 'off') continue;
-              if (!row?.protected) hidden.push(row.key);
-            }
-            scopeIdToPackage = idToPackage;
-            publishScopeHidden(hidden);
-          } catch {
-            // Fail open: an unavailable scope API must never remove plugin UI.
-          }
-        };
-        sync();
-        const timer = setInterval(sync, 1500);
-        window.addEventListener('dsh-plugin-scope-changed', sync);
-        return () => {
-          disposed = true;
-          clearInterval(timer);
-          window.removeEventListener('dsh-plugin-scope-changed', sync);
-        };
-      }, [sessionId]);
-      return null;
-    }
-
-    // One generic layer for every React slot registration. The scope API works on
-    // package names; slot registrations expose either `key` (the package id) or an
-    // `id` derived from the package slug. Wrapping the component lets React
-    // re-render when the hidden set changes instead of relying on per-plugin CSS.
-    const scopeHidden = new Set();
-    const scopeHiddenListeners = new Set();
-    let scopeIdToPackage = new Map();
-
-    function publishScopeHidden(packages) {
-      const next = new Set((packages ?? []).filter((value) => typeof value === 'string' && value.length > 0));
-      if (next.size === scopeHidden.size && [...next].every((value) => scopeHidden.has(value))) return;
-      scopeHidden.clear();
-      for (const value of next) scopeHidden.add(value);
-      for (const listener of [...scopeHiddenListeners]) {
-        try { listener(); } catch { /* ignore one bad slot */ }
-      }
-    }
-
-
-    function slotOwnedBy(options, pkg) {
-      const key = typeof options?.key === 'string' ? options.key : '';
-      const id = typeof options?.id === 'string' ? options.id : '';
-      if (key === pkg || key.startsWith(`${pkg}/`) || key.startsWith(`${pkg}:`)) return true;
-      if (id && scopeIdToPackage.get(id) === pkg) return true;
-      const slug = pkg.replace(/^@[^/]+\//, '').replace(/^dsh-/, '');
-      return id === slug || id.startsWith(`${slug}-`) || id.startsWith(`${slug}:`) || id.startsWith(`${slug}.`);
-    }
-
-    function slotIsHidden(options) {
-      for (const pkg of scopeHidden) {
-        if (pkg === 'dsh-plugins-scope') continue;
-        if (slotOwnedBy(options, pkg)) return true;
-      }
-      return false;
-    }
-
-    function ScopeSlotGuard({ options, Component, ...props }) {
-      const hidden = React.useSyncExternalStore(
-        (listener) => {
-          scopeHiddenListeners.add(listener);
-          return () => scopeHiddenListeners.delete(listener);
-        },
-        () => slotIsHidden(options),
-        () => false,
-      );
-      return hidden ? null : h(Component, props);
-    }
-
-    function installSlotScopeGuard(ctx) {
-      const slots = ctx.slots;
-      if (slots === undefined || slots.__dshScopeGuard === true) return;
-      const register = slots.register;
-      if (typeof register !== 'function') return;
-      const wrap = (options, component) => {
-        return typeof component === 'function'
-          ? function ScopedSlot(props) {
-            return h(ScopeSlotGuard, { ...props, options, Component: component });
-          }
-          : component;
-      };
-      slots.register = function registerScoped(options, component) {
-        return register.call(slots, options, wrap(options, component));
-      };
-      const registerFactory = slots.registerFactory;
-      if (typeof registerFactory === 'function') {
-        slots.registerFactory = function registerFactoryScoped(options, component) {
-          return registerFactory.call(slots, options, wrap(options, component));
-        };
-      }
-      // Entries registered before this plugin loaded (persona/composer controls are
-      // mounted early) never pass through the wrapper above. Wrap them lazily at the
-      // renderer's read boundary instead of keeping a per-plugin selector table.
-      const core = slots._core;
-      if (core && typeof core.entriesOfSlot === 'function' && core.__dshScopeReadGuard !== true) {
-        const entriesOfSlot = core.entriesOfSlot.bind(core);
-        core.entriesOfSlot = function scopedEntriesOfSlot(key) {
-          const entries = entriesOfSlot(key);
-          if (!Array.isArray(entries)) return entries;
-          return entries.map((entry) => {
-            if (!entry || entry.__dshScopeWrapped === true) return entry;
-            const Component = entry.component;
-            if (Component === null || Component === undefined) return entry;
-            const wrapped = function ScopedExistingSlot(props) {
-              return h(ScopeSlotGuard, { ...props, options: entry.options, Component });
-            };
-            try {
-              entry.component = wrapped;
-              entry.__dshScopeWrapped = true;
-              return entry;
-            } catch {
-              return { ...entry, component: wrapped, __dshScopeWrapped: true };
-            }
-          });
-        };
-        Object.defineProperty(core, '__dshScopeReadGuard', { value: true, enumerable: false });
-      }
-      Object.defineProperty(slots, '__dshScopeGuard', { value: true, enumerable: false });
-    }
-
-    function installContextMenuGuard(ctx) {
-      const menus = ctx.contextMenus;
-      if (menus === undefined || menus.__dshScopeGuard === true) return;
-      const register = menus.register;
-      if (typeof register !== 'function') return;
-      menus.register = function registerScopedMenu(options) {
-        const resolve = options?.resolve;
-        if (typeof resolve !== 'function') return register.call(menus, options);
-        return register.call(menus, {
-          ...options,
-          resolve: async (...args) => {
-            const items = await resolve(...args);
-            if (!Array.isArray(items)) return items;
-            return items.filter((item) => !slotIsHidden({ key: item?.key, id: item?.id }));
-          },
-        });
-      };
-      Object.defineProperty(menus, '__dshScopeGuard', { value: true, enumerable: false });
     }
 
     const LABEL = { on: '开', off: '关' };
@@ -334,6 +180,7 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState('');
       const [query, setQuery] = useState('');
       const [diag, setDiag] = useState('');
+      const [presetList, setPresetList] = useState([]);
       const level = spec.level;
       const isSession = level === 'session';
 
@@ -350,6 +197,12 @@ window.__ModuleLoader__.load({
       }, [isSession, spec.id]);
 
       useEffect(() => { load(true); }, [load]);
+      useEffect(() => {
+        if (!isSession) return;
+        call({ op: 'presets' })
+          .then((data) => setPresetList((data?.presets ?? []).filter((id) => !String(id).startsWith('scope-managed-'))))
+          .catch(() => {});
+      }, [isSession]);
 
       useEffect(() => {
         const onKey = (event) => { if (event.key === 'Escape') onClose(); };
@@ -369,6 +222,32 @@ window.__ModuleLoader__.load({
             value,
           });
           if (result?.application === 'restart-required') setError('已保存；需要重启 DSH 才能完全生效');
+          await load(false);
+        } catch (err) {
+          setError(String(err?.message ?? err));
+        } finally {
+          setBusy('');
+        }
+      };
+
+      const setSessionPreset = async (value) => {
+        setBusy('preset');
+        setError('');
+        try {
+          await call({ op: 'set-preset', sessionId: spec.id, preset: value || null });
+          await load(false);
+        } catch (err) {
+          setError(String(err?.message ?? err));
+        } finally {
+          setBusy('');
+        }
+      };
+
+      const setDefaultPreset = async (value) => {
+        setBusy('default-preset');
+        setError('');
+        try {
+          await call({ op: 'set-default-preset', preset: value || null });
           await load(false);
         } catch (err) {
           setError(String(err?.message ?? err));
@@ -495,6 +374,32 @@ window.__ModuleLoader__.load({
               },
             }, '关闭'),
           ),
+          isSession && state ? h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '10px', fontSize: '12px', color: theme.muted } },
+            h('span', null, '会话预设'),
+            h('select', {
+              value: state.preset ?? '',
+              disabled: busy === 'preset',
+              onChange: (event) => setSessionPreset(event.target.value),
+              style: { minWidth: '180px', fontSize: '12px', padding: '4px 8px', borderRadius: '6px', border: theme.border, background: theme.surface, color: theme.text },
+            },
+              h('option', { value: '' }, '不指定（按插件开关）'),
+              presetList.map((id) => h('option', { key: id, value: id }, id)),
+            ),
+            h('span', { style: { color: theme.faint } }, '新会话运行前选择；已开始的会话不可切换'),
+          ) : null,
+          state ? h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '8px', fontSize: '12px', color: theme.muted } },
+            h('span', null, '新会话默认预设'),
+            h('select', {
+              value: state.defaultPreset ?? '',
+              disabled: busy === 'default-preset',
+              onChange: (event) => setDefaultPreset(event.target.value),
+              style: { minWidth: '180px', fontSize: '12px', padding: '4px 8px', borderRadius: '6px', border: theme.border, background: theme.surface, color: theme.text },
+            },
+              h('option', { value: '' }, '不指定（按插件开关）'),
+              presetList.map((id) => h('option', { key: id, value: id }, id)),
+            ),
+            h('span', { style: { color: theme.faint } }, '只影响以后新建的会话；当前会话用上面的“会话预设”'),
+          ) : null,
           error ? h('div', { style: { marginTop: '8px', fontSize: '12px', color: theme.warn } }, error) : null,
           diag ? h('div', { style: { marginTop: '6px', fontSize: '12px', color: theme.muted, whiteSpace: 'pre-wrap' } }, diag) : null,
           !state
@@ -699,7 +604,7 @@ window.__ModuleLoader__.load({
         h('div', null,
           h('div', { style: { fontSize: '15px', fontWeight: 600, color: theme.text } }, '第三方插件作用域'),
           h('div', { style: { marginTop: '4px', color: theme.muted, lineHeight: 1.65 } },
-            '类型按插件描述自动判定：工具、模型、提示词等会随会话变化的是“会话级”；壁纸、界面、管理、远程连接类只在全局生效的是“仅全局”。远程/隧道插件固定全局，避免关掉会话时把连接通道一起关掉。开关只改“这一层”，右侧文字说明它当前是跟随上一层还是本层已固定。'),
+            '类型按插件描述自动判定：工具、模型、提示词等会随会话变化的是“会话级”；壁纸、界面、管理等只在全局生效的是“仅全局”。开关只改“这一层”，右侧文字说明它当前是跟随上一层还是本层已固定。'),
           message
             ? h('div', { style: { marginTop: '6px', fontSize: '12px', color: theme.warn } }, message)
             : null,
@@ -822,11 +727,156 @@ window.__ModuleLoader__.load({
       }), 'plugin-scopes: session menu');
     }
 
+    const hiddenPackages = new Set();
+    const idToPackage = new Map();
+    const componentToPackage = new Map();
+    const guardListeners = new Set();
+    let guardInstalled = false;
+    let guardVersion = 0;
+    let pollTimer;
+
+    function emitGuard() {
+      guardVersion += 1;
+      for (const listener of guardListeners) {
+        try { listener(); } catch { /* ignore */ }
+      }
+    }
+
+    function subscribeGuard(listener) {
+      guardListeners.add(listener);
+      return () => guardListeners.delete(listener);
+    }
+
+    function installRegistrationGuard(ctx) {
+      if (!ctx.slots || typeof ctx.slots.register !== 'function') return;
+      const originalRegister = ctx.slots.register.bind(ctx.slots);
+      const guarded = new WeakMap();
+      const makeById = (id, component) => {
+        function GuardedById(props) {
+          const pkg = idToPackage.get(id);
+          if (!pkg) return h(component, props);
+          return h(GuardedForPackage, { pkg, component, props });
+        }
+        guarded.set(component, GuardedById);
+        return GuardedById;
+      };
+      ctx.slots.register = function registerWithScope(options, component) {
+        try {
+          const id = options?.id ?? options?.key;
+          if (typeof id === 'string' && typeof component === 'function') {
+            return originalRegister(options, guarded.get(component) ?? makeById(id, component));
+          }
+        } catch { /* fail open */ }
+        return originalRegister(options, component);
+      };
+    }
+
+    function GuardedForPackage({ pkg, component, props }) {
+      const hidden = useSyncExternalStore(
+        subscribeGuard,
+        () => hiddenPackages.has(pkg),
+        () => hiddenPackages.has(pkg),
+      );
+      return hidden ? null : h(component, props);
+    }
+
+    function installEntryGuard(ctx) {
+      if (guardInstalled) return;
+      const core = ctx.slots?._core;
+      if (!core || typeof core.entriesOfSlot !== 'function') return;
+      guardInstalled = true;
+      globalThis.__scopeGuard = { installed: true, entries: 0, hidden: [], mapped: 0, wrapped: 0, map: [] };
+      const original = core.entriesOfSlot.bind(core);
+      const wrapped = new WeakMap();
+      const makeGuarded = (pkg, component) => {
+        function GuardedSlot(props) {
+          const hidden = useSyncExternalStore(
+            subscribeGuard,
+            () => hiddenPackages.has(pkg),
+            () => hiddenPackages.has(pkg),
+          );
+          return hidden ? null : h(component, props);
+        }
+        return GuardedSlot;
+      };
+      core.entriesOfSlot = function entriesOfSlotWithScopes(name) {
+        const entries = original(name);
+        if (!Array.isArray(entries) || entries.length === 0) return entries;
+        return entries.map((entry) => {
+          if (globalThis.__scopeGuard) { globalThis.__scopeGuard.entries += 1; if (!globalThis.__scopeGuard.sample && String(name).includes('input')) globalThis.__scopeGuard.sample = entries.map(e=>({registrant:e.registrant, comp:String(e.component?.name||''), inject:String(e.inject||''), opt:e.options})); }
+          const opts = entry?.options ?? entry ?? {};
+          const pkg = idToPackage.get(opts.key) ?? idToPackage.get(opts.id) ?? componentToPackage.get(entry?.component?.name);
+          if (!pkg) return entry;
+          let component = wrapped.get(entry);
+          if (!component) {
+            component = makeGuarded(pkg, entry.component);
+            wrapped.set(entry, component);
+            if (globalThis.__scopeGuard) globalThis.__scopeGuard.wrapped += 1;
+          }
+          return { ...entry, component };
+        });
+      };
+    }
+
+    function installClientScope(ctx) {
+      try { installRegistrationGuard(ctx); } catch { /* fail open */ }
+      try { installEntryGuard(ctx); } catch { /* fail open */ }
+      function SessionProbe(props) {
+        const sessionId = props?.sessionId ?? props?.session?.id ?? props?.agent?.id ?? props?.context?.sessionId;
+        useEffect(() => {
+          if (!sessionId) return undefined;
+          if (globalThis.__scopeGuard) globalThis.__scopeGuard.sessionId = sessionId;
+          let alive = true;
+          const tick = async () => {
+            try {
+              const data = await call({ op: 'state', sessionId });
+              if (!alive) return;
+              const nextHidden = new Set();
+              const nextMap = new Map();
+              for (const row of data?.rows ?? []) {
+                if (!Array.isArray(row.clientIds)) continue;
+                for (const id of row.clientIds) if (typeof id === 'string' && id) nextMap.set(id, row.key);
+                if (row.scoped && row.effective === 'off') nextHidden.add(row.key);
+              }
+              idToPackage.clear();
+              componentToPackage.clear();
+              for (const [id, pkg] of nextMap) {
+                const encoded = String(id).match(/^#(.+)#(.+)$/);
+                if (encoded) {
+                  componentToPackage.set(encoded[2], pkg);
+                  idToPackage.set(encoded[1], pkg);
+                } else {
+                  idToPackage.set(id, pkg);
+                }
+              }
+              hiddenPackages.clear();
+              for (const pkg of nextHidden) hiddenPackages.add(pkg);
+              if (globalThis.__scopeGuard) { globalThis.__scopeGuard.hidden = [...hiddenPackages]; globalThis.__scopeGuard.mapped = idToPackage.size; globalThis.__scopeGuard.map = [...idToPackage.keys()]; }
+              emitGuard();
+            } catch {
+              /* fail open: never break the composer */
+            }
+          };
+          tick();
+          pollTimer = setInterval(tick, 1200);
+          return () => { alive = false; clearInterval(pollTimer); };
+        }, [sessionId]);
+        return null;
+      }
+      try {
+        ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
+          name: 'conversation.input.left',
+          id: 'plugin-scopes-session-probe',
+          order: 999,
+          label: '',
+        }, SessionProbe));
+      } catch { /* slot may not exist */ }
+    }
+
     return {
       inject: ['slots', 'contextMenus'],
       apply(ctx) {
-        installSlotScopeGuard(ctx);
-        installContextMenuGuard(ctx);
+        installClientScope(ctx);
         ctx.slots.inject('plugins.tab', () => ctx.slots.register({
           name: 'plugins.tab',
           id: 'plugin-scopes',
@@ -839,12 +889,6 @@ window.__ModuleLoader__.load({
           order: 30,
           label: '插件作用域',
         }, NewSessionScope));
-        ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
-          name: 'conversation.input.left',
-          id: 'plugin-scopes-client-ui',
-          order: 900,
-          inject: (sessionId) => ({ sessionId }),
-        }, ClientUiHider));
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
           name: 'shell.overlay',
           id: 'plugin-scopes-dialog',
