@@ -180,7 +180,6 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState('');
       const [query, setQuery] = useState('');
       const [diag, setDiag] = useState('');
-      const [presetList, setPresetList] = useState([]);
       const level = spec.level;
       const isSession = level === 'session';
 
@@ -197,13 +196,6 @@ window.__ModuleLoader__.load({
       }, [isSession, spec.id]);
 
       useEffect(() => { load(true); }, [load]);
-      useEffect(() => {
-        if (!isSession) return;
-        call({ op: 'presets' })
-          .then((data) => setPresetList((data?.presets ?? []).filter((id) => !String(id).startsWith('scope-managed-'))))
-          .catch(() => {});
-      }, [isSession]);
-
       useEffect(() => {
         const onKey = (event) => { if (event.key === 'Escape') onClose(); };
         document.addEventListener('keydown', onKey);
@@ -222,32 +214,6 @@ window.__ModuleLoader__.load({
             value,
           });
           if (result?.application === 'restart-required') setError('已保存；需要重启 DSH 才能完全生效');
-          await load(false);
-        } catch (err) {
-          setError(String(err?.message ?? err));
-        } finally {
-          setBusy('');
-        }
-      };
-
-      const setSessionPreset = async (value) => {
-        setBusy('preset');
-        setError('');
-        try {
-          await call({ op: 'set-preset', sessionId: spec.id, preset: value || null });
-          await load(false);
-        } catch (err) {
-          setError(String(err?.message ?? err));
-        } finally {
-          setBusy('');
-        }
-      };
-
-      const setDefaultPreset = async (value) => {
-        setBusy('default-preset');
-        setError('');
-        try {
-          await call({ op: 'set-default-preset', preset: value || null });
           await load(false);
         } catch (err) {
           setError(String(err?.message ?? err));
@@ -374,32 +340,6 @@ window.__ModuleLoader__.load({
               },
             }, '关闭'),
           ),
-          isSession && state ? h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '10px', fontSize: '12px', color: theme.muted } },
-            h('span', null, '会话预设'),
-            h('select', {
-              value: state.preset ?? '',
-              disabled: busy === 'preset',
-              onChange: (event) => setSessionPreset(event.target.value),
-              style: { minWidth: '180px', fontSize: '12px', padding: '4px 8px', borderRadius: '6px', border: theme.border, background: theme.surface, color: theme.text },
-            },
-              h('option', { value: '' }, '不指定（按插件开关）'),
-              presetList.map((id) => h('option', { key: id, value: id }, id)),
-            ),
-            h('span', { style: { color: theme.faint } }, '新会话运行前选择；已开始的会话不可切换'),
-          ) : null,
-          state ? h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '8px', fontSize: '12px', color: theme.muted } },
-            h('span', null, '新会话默认预设'),
-            h('select', {
-              value: state.defaultPreset ?? '',
-              disabled: busy === 'default-preset',
-              onChange: (event) => setDefaultPreset(event.target.value),
-              style: { minWidth: '180px', fontSize: '12px', padding: '4px 8px', borderRadius: '6px', border: theme.border, background: theme.surface, color: theme.text },
-            },
-              h('option', { value: '' }, '不指定（按插件开关）'),
-              presetList.map((id) => h('option', { key: id, value: id }, id)),
-            ),
-            h('span', { style: { color: theme.faint } }, '只影响以后新建的会话；当前会话用上面的“会话预设”'),
-          ) : null,
           error ? h('div', { style: { marginTop: '8px', fontSize: '12px', color: theme.warn } }, error) : null,
           diag ? h('div', { style: { marginTop: '6px', fontSize: '12px', color: theme.muted, whiteSpace: 'pre-wrap' } }, diag) : null,
           !state
@@ -484,21 +424,6 @@ window.__ModuleLoader__.load({
           const result = await call(payload);
           if (result?.application === 'restart-required') setMessage('已保存；该改动需要重启 DSH 后完全生效');
           else if (result?.application === 'overridden') setMessage('已保存；当前被别的配置覆盖，重启后再看');
-          await load(workspaceId, false);
-        } catch (error) {
-          setMessage(String(error?.message ?? error));
-        } finally {
-          setBusy('');
-        }
-      }, [workspaceId, load]);
-
-      const manage = useCallback(async (row, on) => {
-        setBusy(`${row.key}:manage`);
-        setMessage('');
-        try {
-          const result = await call({ op: 'manage', key: row.key, value: on ? 'on' : 'off' });
-          if (result?.restartRequired) setMessage('已写入；这项改动需要重启 DSH 后才会真正接管');
-          else if (result?.application === 'applied') setMessage(on ? '已接管：新会话按作用域挂载，旧会话不受影响' : '已取消接管');
           await load(workspaceId, false);
         } catch (error) {
           setMessage(String(error?.message ?? error));
@@ -804,8 +729,10 @@ window.__ModuleLoader__.load({
         if (!Array.isArray(entries) || entries.length === 0) return entries;
         return entries.map((entry) => {
           if (globalThis.__scopeGuard) { globalThis.__scopeGuard.entries += 1; if (!globalThis.__scopeGuard.sample && String(name).includes('input')) globalThis.__scopeGuard.sample = entries.map(e=>({registrant:e.registrant, comp:String(e.component?.name||''), inject:String(e.inject||''), opt:e.options})); }
+          const componentName = String(entry?.component?.name ?? '');
+          if (/terminal|pty/i.test(String(name)) || /terminal|pty/i.test(componentName)) return entry;
           const opts = entry?.options ?? entry ?? {};
-          const pkg = idToPackage.get(opts.key) ?? idToPackage.get(opts.id) ?? componentToPackage.get(entry?.component?.name);
+          const pkg = idToPackage.get(opts.key) ?? idToPackage.get(opts.id) ?? componentToPackage.get(componentName);
           if (!pkg) return entry;
           let component = wrapped.get(entry);
           if (!component) {
@@ -819,7 +746,10 @@ window.__ModuleLoader__.load({
     }
 
     function installClientScope(ctx) {
-      try { installRegistrationGuard(ctx); } catch { /* fail open */ }
+      // Registration-time wrapping changes component identity for every slot,
+      // including terminal/core panels. Only wrap entries that we can actually
+      // attribute to a managed package (entry guard, lazily after the state map
+      // is known). This is the 0.6.0 terminal regression fix.
       try { installEntryGuard(ctx); } catch { /* fail open */ }
       function SessionProbe(props) {
         const sessionId = props?.sessionId ?? props?.session?.id ?? props?.agent?.id ?? props?.context?.sessionId;

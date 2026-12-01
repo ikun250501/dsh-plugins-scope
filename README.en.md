@@ -60,8 +60,8 @@ The plugin patches DSH internals:
 - `SystemPrompt.assemble` / `SystemPrompt.context`
 - `SkillsService.list` / `get`
 - `EventsService.waterfall` (only `llm/stream`)
-- `AgentLoop.initializeAgent` (only when managed loading is enabled)
-- `agentLoop.initializeAgent` (managed composition only)
+- client slots / commands (filtered by package; terminal/pty exempt)
+- `plugin-scopes/api` (POST + custom header)
 
 These are internal implementations, not a stable public API. A DSH upgrade may break them. After upgrading DSH, verify in a throwaway session that turning a plugin off really removes its tools/prompts.
 

@@ -16,9 +16,10 @@ import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const name = 'plugin-scopes';
-export const inject = ['tools', 'systemPrompt', 'webServer', 'workspaceRegistry', 'sessions', 'agents', 'agentPresets', 'agentLoop'];
+export const inject = ['tools', 'systemPrompt', 'webServer', 'workspaceRegistry', 'sessions', 'agents'];
 
 const API_PATH = '/plugin-scopes/api';
 const PATCH_MARK = Symbol.for('dsh.plugin-scopes.resolve-patch');
@@ -30,7 +31,6 @@ const SECTION_OWNERS = Symbol.for('dsh.plugin-scopes.section-owners');
 const CONTEXT_OWNERS = Symbol.for('dsh.plugin-scopes.context-owners');
 const STREAM_PATCH_MARK = Symbol.for('dsh.plugin-scopes.stream-patch-v1');
 const SKILL_PATCH_MARK = Symbol.for('dsh.plugin-scopes.skill-patch-v1');
-const COMPOSE_MARK = Symbol.for('dsh.plugin-scopes.compose-mount-v1');
 const STREAM_HOOK = Symbol.for('dsh.plugin-scopes.stream-hook');
 const STREAM_STATS = Symbol.for('dsh.plugin-scopes.stream-stats');
 const COMMAND_PATCH_MARK = Symbol.for('dsh.plugin-scopes.command-patch-v1');
@@ -236,6 +236,28 @@ function packageDescription(dir) {
   } catch {
     return '';
   }
+}
+
+function readScopeOverrides() {
+  try {
+    const file = path.join(path.dirname(fileURLToPath(import.meta.url)), 'scope-overrides.json');
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return data && typeof data.packages === 'object' ? data.packages : {};
+  } catch {
+    return {};
+  }
+}
+
+const SCOPE_OVERRIDES = readScopeOverrides();
+
+function declaredScope(dir, pkg) {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    const value = manifest?.dsh?.scope ?? manifest?.dsh?.pluginScope;
+    if (value === 'global' || value === 'agent') return value;
+  } catch { /* manifest is optional */ }
+  const override = SCOPE_OVERRIDES[pkg];
+  return override === 'global' || override === 'agent' ? override : null;
 }
 
 function describeScope(dir) {
@@ -837,7 +859,8 @@ function makeService(ctx) {
       const runtimeContexts = attrStore().contexts.get(pkg);
       const contexts = runtimeContexts?.size ? [...new Set([...staticContexts, ...runtimeContexts.keys()])] : staticContexts;
       const capability = tools.length > 0 || prompts.length > 0 || contexts.length > 0;
-      const scoped = PROTECTED.has(pkg) ? false : (desc.decision ?? capability);
+      const declared = PROTECTED.has(pkg) ? 'global' : declaredScope(dir, pkg);
+      const scoped = declared === 'global' ? false : declared === 'agent' ? true : (desc.decision ?? capability);
       const axes = [tools.length, prompts.length, contexts.length].filter((count) => count > 0).length;
       const kind = !capability ? 'global' : axes > 1 ? 'mixed' : tools.length > 0 ? 'tools' : prompts.length > 0 ? 'prompt' : 'context';
       rows.push({
@@ -851,9 +874,10 @@ function makeService(ctx) {
         kind,
         capability,
         scoped,
-        descScope: PROTECTED.has(pkg) ? false : desc.decision,
-        category: PROTECTED.has(pkg) ? 'global' : desc.category,
-        reason: PROTECTED.has(pkg) ? '基础插件，不参与作用域' : desc.reason,
+        forceGlobal: declared === 'global',
+        descScope: declared === 'global' ? false : declared === 'agent' ? true : desc.decision,
+        category: declared === 'global' ? 'global' : declared === 'agent' ? 'agent' : desc.category,
+        reason: PROTECTED.has(pkg) ? '基础插件，不参与作用域' : declared === 'global' ? 'manifest: global' : declared === 'agent' ? 'manifest: agent' : desc.reason,
         protected: PROTECTED.has(pkg),
       });
     }
@@ -891,7 +915,7 @@ function makeService(ctx) {
     }
     for (const row of rows) {
       row.capability = row.tools.length > 0 || row.promptSections.length > 0 || (row.promptContexts?.length ?? 0) > 0;
-      row.scoped = !row.protected && (row.descScope === true || row.capability);
+      row.scoped = !row.protected && !row.forceGlobal && (row.descScope === true || row.capability);
       const axes = [row.tools.length, row.promptSections.length, row.promptContexts?.length ?? 0].filter((count) => count > 0).length;
       row.kind = !row.capability ? 'global' : axes > 1 ? 'mixed' : row.tools.length > 0 ? 'tools' : row.promptSections.length > 0 ? 'prompt' : 'context';
     }
@@ -929,134 +953,6 @@ function makeService(ctx) {
       }
     }
     return hidden;
-  }
-
-  const composePresets = new Map()
-
-  function managedPackagesForSession(sessionId) {
-    const store = readStore()
-    const managed = new Set(Array.isArray(store.managed) ? store.managed : [])
-    if (managed.size === 0) {
-      for (const row of rowsCached()) if (row.scoped) managed.add(row.key)
-    }
-    if (managed.size === 0) return []
-    const rows = rowsCached()
-    const workspaceId = workspaceIdForSession(sessionId)
-    const packages = []
-    for (const row of rows) {
-      if (!row.scoped || !managed.has(row.key)) continue
-      if (effective(ctx, store, row.key, workspaceId, sessionId) !== 'on') continue
-      if (profileDeps().bundles.includes(row.key)) continue
-      packages.push(row.key)
-    }
-    return packages
-  }
-
-  const profileRequire = createRequire(path.join(PROFILE_DIR, 'package.json'))
-  function bundleConfigFor(name) {
-    try {
-      const dir = packageDir(name)
-      const patch = path.join(dir, 'cordis.patch.yml')
-      if (!fs.existsSync(patch)) return {}
-      const doc = profileRequire('yaml').parse(fs.readFileSync(patch, 'utf8'))
-      const entries = []
-      for (const item of Array.isArray(doc) ? doc : []) {
-        if (Array.isArray(item?.insert)) entries.push(...item.insert)
-        if (item?.name === name || item?.id === name) entries.push(item)
-      }
-      const hit = entries.find((e) => e?.name === name) ?? entries.find((e) => e?.id === name)
-      return hit?.config ?? {}
-    } catch {
-      return {}
-    }
-  }
-
-  const ISOLATE_SERVICES = { 'dsh-ops': { opsSettings: true } }
-  async function presetForPackages(packages) {
-    const key = packages.join('|')
-    if (composePresets.has(key)) return composePresets.get(key)
-    let hash = 5381
-    for (let i = 0; i < key.length; i += 1) hash = ((hash * 33) ^ key.charCodeAt(i)) >>> 0
-    const id = `scope-managed-${hash.toString(36)}`
-    await ctx.agentPresets.register({
-      id,
-      name: `作用域 ${packages.length} 个`,
-      plugins: packages.map((name) => ({ id: `scope:${name}`, name, config: bundleConfigFor(name), ...(ISOLATE_SERVICES[name] ? { isolate: ISOLATE_SERVICES[name] } : {}) })),
-    })
-    composePresets.set(key, id)
-    return id
-  }
-
-  function installComposeMount() {
-    if (globalThis[COMPOSE_MARK]) return
-    const loop = ctx.get('agentLoop')
-    if (!loop || typeof loop.initializeAgent !== 'function') return
-    globalThis[COMPOSE_MARK] = true
-    const original = loop.initializeAgent
-    loop.initializeAgent = async function initializeWithScopes(ownerCtx, options = {}) {
-      const userSetup = options.setup
-      const sessionId = options.session?.id ?? options.sessionId
-      return original.call(this, ownerCtx, {
-        ...options,
-        setup: async (agentCtx, agent) => {
-          if (userSetup) await userSetup(agentCtx, agent)
-          try {
-            const id = agent?.id ?? sessionId
-            const canonical = canonicalSessionId(ctx, id)
-            const scopeStore = readStore()
-            const chosen = scopeStore.presets?.[canonical] ?? scopeStore.defaultPreset
-            if (chosen) {
-              await ctx.agentPresets.select(agent, chosen)
-            } else {
-              const packages = managedPackagesForSession(id)
-              if (packages.length > 0) {
-                const presetId = await presetForPackages(packages)
-                await ctx.agentPresets.mount(agentCtx, presetId)
-              }
-            }
-          } catch (error) {
-            console.error('[plugin-scopes] compose mount failed:', error)
-          }
-        },
-      })
-    }
-    ctx.effect(() => () => {
-      loop.initializeAgent = original
-      delete globalThis[COMPOSE_MARK]
-    })
-  }
-
-  async function spawnTest({ basePreset, packages } = {}) {
-    const sessionId = `session-${randomUUID()}`
-    const handle = await ctx.agents.create({
-      sessionId,
-      meta: { cwd: process.cwd(), origin: 'subagent' },
-      setup: async (agentCtx, agent) => {
-        if (basePreset) await ctx.agentPresets.select(agent, basePreset)
-        if (packages?.length) {
-          const presetId = await presetForPackages(packages)
-          await ctx.agentPresets.mount(agentCtx, presetId)
-        }
-      },
-    })
-    if (basePreset) {
-      try { await ctx.agentPresets.select(handle.agent, basePreset) } catch (error) { console.error('[scope] select failed', error) }
-    }
-    await new Promise((resolve) => setTimeout(resolve, 2500))
-    const agent = handle.agent
-    const tools = (agent?.ctx?.tools?.definitions(agent) ?? []).map((d) => d.name)
-    const composed = (() => {
-      try { return ctx.agentPresets.composedPreset(agent.ctx) } catch { return null }
-    })()
-    await handle.dispose()
-    return {
-      sessionId,
-      composed,
-      toolCount: tools.length,
-      opsTools: tools.filter((name) => name.startsWith('ops_')).slice(0, 30),
-      fishTools: tools.filter((name) => name.startsWith('fish_')),
-      sample: tools.slice(0, 12),
-    }
   }
 
   function hiddenPluginsForSession(sessionId, store) {
@@ -1490,6 +1386,7 @@ function makeService(ctx) {
         key: row.key,
         name: row.name,
         scoped: row.scoped,
+        forceGlobal: row.forceGlobal,
         capability: row.capability,
         kind: row.kind,
         category: row.category,
@@ -1717,112 +1614,7 @@ function makeService(ctx) {
   }
 
 
-  async function probeCompose(sessionId) {
-    const packages = managedPackagesForSession(sessionId);
-    let preset = null, error = null;
-    try { preset = await presetForPackages(packages); } catch (e) { error = String(e?.message ?? e); }
-    return { sessionId, packages, preset, error, managed: readStore().managed };
-  }
-
-  async function probeAgents() {
-    const svc = ctx.agents;
-    const list = await (svc.list?.() ?? svc.all?.() ?? []);
-    const agents = Array.isArray(list) ? list : (list?.agents ?? []);
-    const out = [];
-    for (const agent of agents.slice(0, 6)) {
-      try {
-        const sp = agent.ctx.systemPrompt ?? ctx.get("systemPrompt");
-        const sym = Object.getOwnPropertySymbols(agent.ctx).find((x) => x.description === "dsh.scope");
-        const scope = sym ? agent.ctx[sym] : undefined;
-        const asm = await sp.assemble({ agent, scope });
-        out.push({ id: agent.id, sections: (asm?.sections ?? []).map((x) => x.name), contexts: (asm?.contexts ?? []).map((x) => x.name) });
-      } catch (e) { out.push({ id: agent.id, error: String(e?.message ?? e) }); }
-    }
-    return { agents: out };
-  }
-
-  async function probePresetMount() {
-    const presetId = `probe-persona-${randomUUID().slice(0, 8)}`;
-    await ctx.agentPresets.register({
-      id: presetId,
-      name: "probe persona",
-      plugins: [{ id: `scope:dsh-persona-dafeiyu`, name: "dsh-persona-dafeiyu", config: bundleConfigFor("dsh-persona-dafeiyu") }],
-    });
-    const sid = `session-${randomUUID()}`;
-    const h = await ctx.agents.create({
-      sessionId: sid,
-      meta: { cwd: process.cwd(), origin: "subagent" },
-      setup: async (agentCtx) => { await ctx.agentPresets.mount(agentCtx, presetId); },
-    });
-    await new Promise((r) => setTimeout(r, 400));
-    const sp = h.agent.ctx.systemPrompt ?? ctx.get("systemPrompt");
-    const sym = Object.getOwnPropertySymbols(h.agent.ctx).find((x) => x.description === "dsh.scope");
-    const scope = sym ? h.agent.ctx[sym] : undefined;
-    const asm = await sp.assemble({ agent: h.agent, scope });
-    const out = { presetId, sections: (asm?.sections ?? []).map((x) => x.name).filter((n) => n.includes("dafeiyu")) };
-    await h.dispose();
-    return out;
-  }
-
-  async function probeAgentMount() {
-    const mk = () => ctx.agents.create({ sessionId: `session-${randomUUID()}`, meta: { cwd: process.cwd(), origin: "subagent" } });
-    const ha = await mk();
-    const hb = await mk();
-    const fiber = await ha.agent.ctx.plugin({
-      inject: ["tools"],
-      apply(scoped) {
-        scoped.tools.register({
-          name: "scope_probe_marker",
-          description: "scope probe marker",
-          parameters: { type: "object", properties: {}, additionalProperties: false },
-          output: { schema: { type: "object" }, render: () => [{ type: "text", text: "probe" }] },
-          execute: async () => ({ ok: true }),
-        });
-        scoped.systemPrompt.section({
-          name: "scope_probe_prompt",
-          order: 999,
-          interpolate: false,
-          text: () => "SCOPE_PROBE_PROMPT",
-        });
-      },
-    });
-    await new Promise((r) => setTimeout(r, 300));
-    const names = (agent) => (agent.ctx.tools.definitions(agent) ?? []).map((d) => d.name);
-    const out = { a: names(ha.agent).filter((n) => n === "scope_probe_marker"), b: names(hb.agent).filter((n) => n === "scope_probe_marker") };
-    try {
-      const sp = ha.agent.ctx.systemPrompt ?? ctx.get("systemPrompt");
-      let scope;
-      try { scope = ha.agent.ctx.get("scope"); out.scopeSvc = typeof scope; } catch (e) { out.scopeErr = String(e?.message ?? e); }
-      try { scope = scope ?? ha.agent.ctx.scope; } catch (e) { out.scopePropErr = String(e?.message ?? e); }
-      try { const sym = Object.getOwnPropertySymbols(ha.agent.ctx).find((x) => x.description === "dsh.scope"); if (sym) { scope = ha.agent.ctx[sym]; out.scopeSym = String(scope); } } catch (e) { out.scopeSymErr = String(e?.message ?? e); }
-      out.scope = typeof scope === "string" ? scope : (scope?.id ?? null);
-      const asm = await sp.assemble({ agent: ha.agent, scope });
-      out.aPrompt = (asm?.sections ?? []).map((x) => x.name).filter((n) => n.includes("scope_probe"));
-      try {
-        const persona = await import("file:///C:/Users/win11/.dsh/profiles/webtest2/node_modules/dsh-persona-dafeiyu/lib/index.js");
-        await ha.agent.ctx.plugin(persona);
-        await new Promise((r) => setTimeout(r, 200));
-        const asm2 = await sp.assemble({ agent: ha.agent, scope });
-        out.aPrompt2 = (asm2?.sections ?? []).map((x) => x.name).filter((n) => n.includes("dafeiyu") || n.includes("scope_probe"));
-        const symB = Object.getOwnPropertySymbols(hb.agent.ctx).find((x) => x.description === "dsh.scope");
-        const scopeB = symB ? hb.agent.ctx[symB] : undefined;
-        const spB = hb.agent.ctx.systemPrompt ?? ctx.get("systemPrompt");
-        const asmB = await spB.assemble({ agent: hb.agent, scope: scopeB });
-        out.bPrompt2 = (asmB?.sections ?? []).map((x) => x.name).filter((n) => n.includes("dafeiyu") || n.includes("scope_probe"));
-      } catch (e) { out.personaErr = String(e?.message ?? e); }
-    } catch (e) { out.promptError = String(e?.message ?? e); }
-    await fiber.dispose();
-    await ha.dispose();
-    await hb.dispose();
-    return out;
-  }
-
   async function handleRequest({ op, level, id, key, value, workspaceId, sessionId, preset, packages }) {
-    if (op === 'probe-mount' && process.env.DSH_SCOPE_PROBE === '1') return probeAgentMount();
-    if (op === 'probe-preset' && process.env.DSH_SCOPE_PROBE === '1') return probePresetMount();
-    if (op === 'probe-agents' && process.env.DSH_SCOPE_PROBE === '1') return probeAgents();
-    if (op === 'probe-compose' && process.env.DSH_SCOPE_PROBE === '1') return probeCompose(sessionId);
-    if (op === 'probe-hooks' && process.env.DSH_SCOPE_PROBE === '1') { const loop = ctx.get('agentLoop'); return { loop: !!loop, compose: !!globalThis[Symbol.for('dsh.plugin-scopes.compose-mount-v1')], fn: loop ? String(loop.initializeAgent).slice(0,120) : null, presets: (await ctx.agentPresets.list()).map((x)=>x.id) }; }
     if (op === 'state') return stateFor({ workspaceId, sessionId });
     if (op === 'skills') return skillListFor(sessionId);
     if (op === 'debug') return debugState(sessionId);
@@ -1855,31 +1647,6 @@ function makeService(ctx) {
         }));
       return { manager: true, key, count: plugins.length, matches };
     }
-    if (op === 'set-default-preset') {
-      const store2 = readStore()
-      store2.defaultPreset = preset || null
-      writeStore(store2)
-      return { ...stateFor({}), defaultPreset: store2.defaultPreset }
-    }
-    if (op === 'set-preset') {
-      const store2 = readStore()
-      const sid = canonicalSessionId(ctx, id ?? sessionId)
-      if (!preset) delete store2.presets?.[sid]
-      else { if (!store2.presets) store2.presets = {}; store2.presets[sid] = preset }
-      writeStore(store2)
-      return { ...stateFor({ sessionId: sid }), sessionId: sid, preset: preset ?? null }
-    }
-    if (op === 'preset-inventory') {
-      return { inventory: await ctx.agentPresets.compositionInventory() };
-    }
-    if (op === 'presets') {
-      const listed = await ctx.agentPresets.list();
-      const presets = Array.isArray(listed) ? listed : (listed?.presets ?? []);
-      return { presets: presets.map((preset) => preset.id ?? preset) };
-    }
-    if (op === 'spawn') {
-      return spawnTest({ basePreset: preset, packages });
-    }
     if (op === 'refresh') {
       cache.clear();
       collectObserved();
@@ -1888,13 +1655,19 @@ function makeService(ctx) {
     throw new Error(`unknown op ${op}`);
   }
 
-  return { collectObserved, rowsCached, stateFor, setValue, handleRequest, hiddenByName, installResolveFilter, installSectionFilter, installSkillFilter, installStreamFilter, installCommandFilter, installComposeMount };
+  return { collectObserved, rowsCached, stateFor, setValue, handleRequest, hiddenByName, installResolveFilter, installSectionFilter, installSkillFilter, installStreamFilter, installCommandFilter };
 }
 
 export function apply(ctx) {
   // Emergency kill switch: a broken manager must never keep the harness from booting.
   if (process.env.DSH_SCOPE_DISABLE === '1') return;
-  const service = makeService(ctx);
+  let service;
+  try {
+    service = makeService(ctx);
+  } catch (error) {
+    try { ctx.logger?.warn?.('plugin-scopes disabled after startup error:', error); } catch {}
+    return;
+  }
   try {
     service.installResolveFilter();
   } catch {
@@ -1919,11 +1692,6 @@ export function apply(ctx) {
     service.installCommandFilter();
   } catch {
     /* command filtering is best effort */
-  }
-  try {
-    service.installComposeMount();
-  } catch {
-    /* keep the plugin usable even if composition mount cannot be installed */
   }
   try {
     service.collectObserved();

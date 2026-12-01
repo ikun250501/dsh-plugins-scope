@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "comment": "Data-only exceptions. Prefer dsh.scope in the plugin manifest; add here only when a package does not declare one.",
+  "packages": {
+    "ds-harness-remote": "global",
+    "dshmarket": "global",
+    "@linxin666/dsh-remote-web-ui": "global"
+  }
+}

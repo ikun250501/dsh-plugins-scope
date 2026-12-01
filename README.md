@@ -62,7 +62,8 @@ dsh plugin --profile <profile> add <本地包目录>
 - `SystemPrompt.assemble` / `SystemPrompt.context`
 - `SkillsService.list` / `get`
 - `EventsService.waterfall`（仅 `llm/stream`）
-- `AgentLoop.initializeAgent`（仅在启用托管加载时）
+- 客户端 slot / 命令注册（按包归属过滤；terminal/pty 不包）
+- `plugin-scopes/api`（POST + 自定义头）
 
 这些是内部实现，不是公开稳定 API；DSH 升级后可能失效。升级 DSH 后请先在一个临时会话里验证“关掉后工具/提示词确实消失”。
 

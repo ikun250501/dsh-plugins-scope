@@ -1,12 +1,17 @@
 # Changelog
 
+## 0.6.3
+
+- 会话级命令过滤：关闭插件后，它注册的 `/命令` 不再出现在输入提示，也不能执行。
+- 会话级客户端 UI 过滤：按 slot 归属隐藏插件入口；terminal/pty 组件明确跳过，避免 0.6.0 的终端回归。
+- 新增 `dsh.scope` / `dsh.pluginScope` 声明式分类，未声明的按注册能力判断；remote/market 通过 `scope-overrides.json` 标为仅全局。
+- 启动 fail-open：作用域初始化失败只停用自身，不阻断 DSH 启动；支持 `DSH_SCOPE_DISABLE=1`。
+- HTTP API 要求 POST + `x-dsh-scope-ui: 1` + 同 Host Origin。
+- 移除 preset、托管加载、spawn/probe 等实验功能；只保留三级开关。
+
 ## 0.6.1
 
-- 会话级隔离改为 preset 级：会话创建时按 `session preset ?? defaultPreset` 选择 DSH Agent Preset，`dsh-ops` 等 preset 提供者的工具/提示词/模型能力按会话真实隔离。
-- 新增 `defaultPreset` 与设置接口；会话弹窗新增「会话预设」「新会话默认预设」。
-- 修复 0.6.0 客户端 guard 影响 `web-ui-all` 导致侧边栏/终端面板消失：受保护的全局 UI 包强制 `effective:on`，客户端只隐藏明确的会话级关闭项。
-- 客户端 slot 包装收窄：只处理能映射到受管包的 slot，未映射组件不加 hook。
-- 桌面端固定回退并保持 0.5.2；0.6.1 先在网页测试 profile 验证。
+- 尝试 preset 级会话隔离；因桌面启动回归已回退，0.6.3 不再包含该路径。
 
 ## 0.5.2
 
